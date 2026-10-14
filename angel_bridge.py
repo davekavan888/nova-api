@@ -79,6 +79,8 @@ class AngelBridge:
             except Exception as e:  # never echo secrets; report only the error type and safe text
                 if str(e).startswith("Angel login failed") or str(e).startswith("no quote"):
                     error = str(e)
+                elif isinstance(e, ModuleNotFoundError):
+                    error = f"Missing Python module: {e.name}"
                 else:
                     error = f"Angel data unavailable ({type(e).__name__})"
                 print(f"[angel] {error}", flush=True)  # visible in Railway logs
