@@ -76,7 +76,7 @@ def health():
     return {"status": "ok", "time_ist": datetime.now(IST).isoformat(timespec="seconds")}
 
 
-@app.get("/snapshot", dependencies=[Depends(require_key)])
+@app.get("/snapshot")
 def snapshot():
     return bridge.snapshot()
 
