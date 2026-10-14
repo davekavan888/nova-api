@@ -76,8 +76,12 @@ class AngelBridge:
                         self._api = None
                         self._ensure_session()
                         prices[name] = self._ltp(name)
-            except Exception as e:  # generic message only; never echo secrets
-                error = str(e) if str(e).startswith("Angel login failed") else "Angel data unavailable"
+            except Exception as e:  # never echo secrets; report only the error type and safe text
+                if str(e).startswith("Angel login failed") or str(e).startswith("no quote"):
+                    error = str(e)
+                else:
+                    error = f"Angel data unavailable ({type(e).__name__})"
+                print(f"[angel] {error}", flush=True)  # visible in Railway logs
                 self._api = None
             out = {
                 "ltp": prices,
