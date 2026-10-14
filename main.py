@@ -1,8 +1,7 @@
 """NOVAFORGE backend (Railway).
 
-Currently: health check, risk guard, edge report, vault, AI helper - all protected by an
-API key header. The Angel SmartAPI login and live LTP feed are NOT in this file yet;
-they get added after the health check passes.
+Health check, live index prices (/snapshot via Angel SmartAPI), risk guard, edge report,
+vault and AI helper. Protected routes need the X-API-Key header.
 """
 import hmac
 import os
@@ -17,6 +16,7 @@ from risk import RiskGuard
 from edge import summarize
 from vault import Vault
 import ask
+from angel_bridge import AngelBridge
 
 IST = timezone(timedelta(hours=5, minutes=30))
 API_KEY = os.environ.get("NOVA_API_KEY", "")
@@ -29,6 +29,7 @@ app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS,
                    allow_methods=["GET", "POST"], allow_headers=["Content-Type", "X-API-Key"])
 
 guard = RiskGuard(capital=CAPITAL)
+bridge = AngelBridge()
 vault = Vault()
 
 
@@ -73,6 +74,11 @@ class AskReq(BaseModel):
 @app.get("/health")
 def health():
     return {"status": "ok", "time_ist": datetime.now(IST).isoformat(timespec="seconds")}
+
+
+@app.get("/snapshot", dependencies=[Depends(require_key)])
+def snapshot():
+    return bridge.snapshot()
 
 
 @app.get("/api/risk/status", dependencies=[Depends(require_key)])
