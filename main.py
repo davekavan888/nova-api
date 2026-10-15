@@ -1,14 +1,14 @@
 """NOVAFORGE backend (Railway).
 
 Health check, live index prices (/snapshot via Angel SmartAPI), risk guard, edge report,
-vault and AI helper. Protected routes need the X-API-Key header.
+vault and AI helper. Protected routes accept the API key or a logged-in session token.
 """
 import hmac
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -17,6 +17,7 @@ from edge import summarize
 from vault import Vault
 import ask
 from angel_bridge import AngelBridge
+from sessions import SessionStore, SESSION_HOURS
 
 IST = timezone(timedelta(hours=5, minutes=30))
 API_KEY = os.environ.get("NOVA_API_KEY", "")
@@ -26,10 +27,11 @@ ALLOWED_ORIGINS = [o.strip() for o in os.environ.get(
 
 app = FastAPI(title="nova-api", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS,
-                   allow_methods=["GET", "POST"], allow_headers=["Content-Type", "X-API-Key"])
+                   allow_methods=["GET", "POST"], allow_headers=["Content-Type", "X-API-Key", "Authorization"])
 
 guard = RiskGuard(capital=CAPITAL)
 bridge = AngelBridge()
+sessions = SessionStore()
 vault = Vault()
 
 
@@ -39,10 +41,23 @@ def startup() -> None:
     vault.init()
 
 
-def require_key(x_api_key: Optional[str] = Header(default=None)) -> None:
-    # Fail closed: if NOVA_API_KEY is not set on Railway, nothing protected works.
-    if not API_KEY or not x_api_key or not hmac.compare_digest(x_api_key, API_KEY):
-        raise HTTPException(status_code=401, detail="unauthorised")
+def _bearer(authorization: Optional[str]) -> Optional[str]:
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    return None
+
+
+def require_key(
+    x_api_key: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+) -> None:
+    """Accepts EITHER the server API key (X-API-Key, for tests/tools) OR a
+    logged-in session token (Authorization: Bearer ...) from the website."""
+    if API_KEY and x_api_key and hmac.compare_digest(x_api_key, API_KEY):
+        return
+    if sessions.is_valid(_bearer(authorization)):
+        return
+    raise HTTPException(status_code=401, detail="unauthorised")
 
 
 class OpenTradeReq(BaseModel):
@@ -61,6 +76,10 @@ class CloseTradeReq(BaseModel):
     reason: str = Field(default="MANUAL", max_length=50)
 
 
+class LoginReq(BaseModel):
+    passkey: str = Field(min_length=1, max_length=200)
+
+
 class KillSwitchReq(BaseModel):
     engaged: bool
 
@@ -74,6 +93,24 @@ class AskReq(BaseModel):
 @app.get("/health")
 def health():
     return {"status": "ok", "time_ist": datetime.now(IST).isoformat(timespec="seconds")}
+
+
+@app.post("/api/login")
+def login(b: LoginReq, request: Request):
+    # Railway puts the real client IP in X-Forwarded-For; use it for the attempt limit.
+    fwd = request.headers.get("x-forwarded-for", "")
+    ip = fwd.split(",")[0].strip() or (request.client.host if request.client else "unknown")
+    ok, msg, token = sessions.login(ip, b.passkey)
+    if not ok:
+        status = 429 if "Too many" in msg else 401
+        raise HTTPException(status_code=status, detail=msg)
+    return {"token": token, "expires_hours": SESSION_HOURS}
+
+
+@app.post("/api/logout")
+def logout(authorization: Optional[str] = Header(default=None)):
+    sessions.logout(_bearer(authorization))
+    return {"ok": True}
 
 
 @app.get("/snapshot")
