@@ -1,12 +1,12 @@
 """NOVAFORGE backend (Railway).
 
 Health check, live index prices (/snapshot via Angel SmartAPI), risk guard, edge report,
-vault and AI helper. Protected routes accept the API key or a logged-in session token.
+vault, AI helper and shared journal. Protected routes accept the API key or a session token.
 """
 import hmac
 import os
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,6 +18,7 @@ from vault import Vault
 import ask
 from angel_bridge import AngelBridge
 from sessions import SessionStore, SESSION_HOURS
+from journal_store import Journal
 
 IST = timezone(timedelta(hours=5, minutes=30))
 API_KEY = os.environ.get("NOVA_API_KEY", "")
@@ -33,12 +34,14 @@ guard = RiskGuard(capital=CAPITAL)
 bridge = AngelBridge()
 sessions = SessionStore()
 vault = Vault()
+journal = Journal()
 
 
 @app.on_event("startup")
 def startup() -> None:
     guard.init_schema()
     vault.init()
+    journal.init()
 
 
 def _bearer(authorization: Optional[str]) -> Optional[str]:
@@ -74,6 +77,10 @@ class OpenTradeReq(BaseModel):
 class CloseTradeReq(BaseModel):
     exit_price: float = Field(ge=0)
     reason: str = Field(default="MANUAL", max_length=50)
+
+
+class JournalPush(BaseModel):
+    records: List[dict] = Field(default_factory=list, max_length=200)
 
 
 class LoginReq(BaseModel):
@@ -144,6 +151,16 @@ def close_trade(trade_id: int, b: CloseTradeReq):
 def kill_switch(b: KillSwitchReq):
     guard.set_kill_switch(b.engaged, who="api")
     return guard.status()
+
+
+@app.get("/api/journal", dependencies=[Depends(require_key)])
+def journal_get():
+    return {"records": journal.list_recent()}
+
+
+@app.post("/api/journal", dependencies=[Depends(require_key)])
+def journal_post(b: JournalPush):
+    return {"saved": journal.upsert(b.records)}
 
 
 @app.get("/api/edge", dependencies=[Depends(require_key)])
