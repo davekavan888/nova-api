@@ -1,4 +1,4 @@
-"""Angel One SmartAPI bridge: login (with TOTP) and live index prices.
+"""Angel One SmartAPI bridge: login (with TOTP), live index prices and automatic ORB.
 
 Secrets come ONLY from Railway variables:
   ANGEL_API_KEY, ANGEL_CLIENT_CODE, ANGEL_PIN, ANGEL_TOTP_SECRET
@@ -11,8 +11,8 @@ from __future__ import annotations
 import os
 import threading
 import time
-from datetime import datetime, timedelta, timezone
-from typing import Any, Dict
+from datetime import datetime, timedelta, timezone, time as dtime
+from typing import Any, Callable, Dict, Optional
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -24,15 +24,18 @@ INDEX = {
     "SENSEX": ("BSE", "SENSEX", "99919000"),
 }
 CACHE_SECONDS = 1.5
+ORB_READY = dtime(9, 31)   # the 09:29 candle closes at 09:30; wait one minute for Angel to publish it
 
 
 class AngelBridge:
-    def __init__(self) -> None:
+    def __init__(self, clock: Optional[Callable[[], datetime]] = None) -> None:
+        self._clock = clock or (lambda: datetime.now(IST))
         self._lock = threading.Lock()
         self._api: Any = None
-        self._session_day: str | None = None
+        self._session_day: Optional[str] = None
         self._cache: Dict[str, Any] = {}
         self._cache_at = 0.0
+        self._orb_cache: Dict[str, Dict[str, Any]] = {}
 
     def _login(self) -> None:
         from SmartApi import SmartConnect   # pip: smartapi-python
@@ -45,10 +48,10 @@ class AngelBridge:
             msg = (resp or {}).get("message", "no response")
             raise RuntimeError(f"Angel login failed: {msg}")
         self._api = api
-        self._session_day = datetime.now(IST).strftime("%Y-%m-%d")
+        self._session_day = self._clock().strftime("%Y-%m-%d")
 
     def _ensure_session(self) -> None:
-        today = datetime.now(IST).strftime("%Y-%m-%d")
+        today = self._clock().strftime("%Y-%m-%d")
         if self._api is None or self._session_day != today:
             self._login()
 
@@ -87,8 +90,55 @@ class AngelBridge:
                 self._api = None
             out = {
                 "ltp": prices,
-                "time_ist": datetime.now(IST).isoformat(timespec="seconds"),
+                "time_ist": self._clock().isoformat(timespec="seconds"),
                 "quoteError": error,
             }
             self._cache, self._cache_at = out, time.monotonic()
             return out
+
+    def orb(self, name: str) -> Dict[str, Any]:
+        """Opening range (09:15 to 09:30) high and low for today, read from Angel's 1-minute candles.
+
+        status: ok | forming | closed | no_data | error. Only 'ok' is cached for the day.
+        """
+        if name not in INDEX:
+            return {"status": "error", "detail": "unknown symbol"}
+        now = self._clock()
+        day = now.strftime("%Y-%m-%d")
+        if now.weekday() >= 5:
+            return {"status": "closed", "day": day}
+        if now.time() < ORB_READY:
+            return {"status": "forming", "day": day}
+        key = f"{name}:{day}"
+        with self._lock:
+            if key in self._orb_cache:
+                return self._orb_cache[key]
+            try:
+                self._ensure_session()
+                exch, _sym, tok = INDEX[name]
+                resp = self._api.getCandleData({
+                    "exchange": exch,
+                    "symboltoken": tok,
+                    "interval": "ONE_MINUTE",
+                    "fromdate": f"{day} 09:15",
+                    "todate": f"{day} 09:31",
+                }) or {}
+            except Exception as e:
+                print(f"[angel-orb] {type(e).__name__}", flush=True)
+                return {"status": "error", "day": day,
+                        "detail": f"Angel candle data unavailable ({type(e).__name__})"}
+            rows = resp.get("data") if resp.get("status") else None
+            if not rows:
+                return {"status": "no_data", "day": day}
+            opening = [r for r in rows
+                       if len(r) >= 4 and "09:15" <= str(r[0])[11:16] < "09:30"]
+            if not opening:
+                return {"status": "no_data", "day": day}
+            high = max(float(r[2]) for r in opening)
+            low = min(float(r[3]) for r in opening)
+            result = {"status": "ok", "day": day, "high": round(high, 2),
+                      "low": round(low, 2), "candles": len(opening)}
+            # keep only today's entries in the cache
+            self._orb_cache = {k: v for k, v in self._orb_cache.items() if k.endswith(day)}
+            self._orb_cache[key] = result
+            return result
