@@ -1,7 +1,7 @@
 """NOVAFORGE backend (Railway).
 
-Health check, live index prices (/snapshot via Angel SmartAPI), risk guard, edge report,
-vault, AI helper and shared journal. Protected routes accept the API key or a session token.
+Health check, live index prices (/snapshot via Angel SmartAPI), automatic ORB, risk guard,
+edge report, vault, AI helper and shared journal. Protected routes accept the API key or a session token.
 """
 import hmac
 import os
@@ -123,6 +123,13 @@ def logout(authorization: Optional[str] = Header(default=None)):
 @app.get("/snapshot")
 def snapshot():
     return bridge.snapshot()
+
+
+@app.get("/api/orb", dependencies=[Depends(require_key)])
+def orb_levels(symbol: str = "NIFTY"):
+    if symbol not in ("NIFTY", "BANKNIFTY", "SENSEX"):
+        raise HTTPException(status_code=400, detail="unknown symbol")
+    return bridge.orb(symbol)
 
 
 @app.get("/api/risk/status", dependencies=[Depends(require_key)])
