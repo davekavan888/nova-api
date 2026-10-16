@@ -22,6 +22,7 @@ from angel_bridge import AngelBridge
 from sessions import SessionStore, SESSION_HOURS
 from journal_store import Journal
 from forecast import ForecastStore, HORIZONS, make_band, summarize as summarize_forecasts
+from signals import SignalLog
 
 IST = timezone(timedelta(hours=5, minutes=30))
 API_KEY = os.environ.get("NOVA_API_KEY", "")
@@ -39,6 +40,7 @@ sessions = SessionStore()
 vault = Vault()
 journal = Journal()
 forecasts = ForecastStore()
+signal_log = SignalLog(forecasts)
 
 
 def _market_open_now(now: datetime) -> bool:
@@ -57,6 +59,10 @@ def _record_once(state: dict) -> None:
     if price and not snap.get("quoteError"):
         ts = time.time()
         forecasts.add_tick(ts, float(price))
+        # Automatic signal log: uses the server's own ORB levels, places no orders.
+        orb = bridge.orb("NIFTY")
+        if orb.get("status") == "ok":
+            signal_log.step(state, ts, float(price), orb["high"], orb["low"], now.hour * 60 + now.minute)
         slot = now.hour * 60 + now.minute
         if now.minute % 5 == 0 and state.get("slot") != slot:
             recent = [p for _, p in forecasts.ticks_between(ts - 3600, ts)]
@@ -64,6 +70,7 @@ def _record_once(state: dict) -> None:
                 forecasts.add_forecast(ts, h, make_band(float(price), recent, h))
             state["slot"] = slot
     forecasts.resolve_due(time.time())
+    signal_log.resolve_due(time.time())
 
 
 def _recorder_loop() -> None:
@@ -82,6 +89,7 @@ def startup() -> None:
     vault.init()
     journal.init()
     forecasts.init()
+    signal_log.init()
     threading.Thread(target=_recorder_loop, daemon=True).start()
 
 
@@ -217,6 +225,18 @@ def forecast_view():
                     "status": r["status"], "inside": r["inside"], "actual": r["actual"],
                     "expires_at": r["expires_at"]} for r in scored[:40]],
         "server_time": time.time(),
+    }
+
+
+@app.get("/api/signals", dependencies=[Depends(require_key)])
+def signals_view():
+    summary = signal_log.summary()
+    return {
+        "summary": {str(k): v for k, v in summary.items()},
+        "recent": [{"made_at": r["made_at"], "direction": r["direction"], "entry": r["entry"],
+                    "orb_high": r["orb_high"], "orb_low": r["orb_low"], "status": r["status"],
+                    "m5": r["m5"], "m10": r["m10"], "m15": r["m15"], "m30": r["m30"],
+                    "mfe30": r["mfe30"], "mae30": r["mae30"]} for r in signal_log.recent(40)],
     }
 
 
