@@ -1,10 +1,12 @@
 """NOVAFORGE backend (Railway).
 
-Health check, live index prices (/snapshot via Angel SmartAPI), automatic ORB, risk guard,
-edge report, vault, AI helper and shared journal. Protected routes accept the API key or a session token.
+Health check, live index prices (/snapshot via Angel SmartAPI), risk guard, edge report,
+vault and AI helper. Protected routes need the X-API-Key header.
 """
 import hmac
 import os
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
@@ -19,6 +21,7 @@ import ask
 from angel_bridge import AngelBridge
 from sessions import SessionStore, SESSION_HOURS
 from journal_store import Journal
+from forecast import ForecastStore, HORIZONS, make_band, summarize as summarize_forecasts
 
 IST = timezone(timedelta(hours=5, minutes=30))
 API_KEY = os.environ.get("NOVA_API_KEY", "")
@@ -35,6 +38,42 @@ bridge = AngelBridge()
 sessions = SessionStore()
 vault = Vault()
 journal = Journal()
+forecasts = ForecastStore()
+
+
+def _market_open_now(now: datetime) -> bool:
+    if now.weekday() >= 5:
+        return False
+    minutes = now.hour * 60 + now.minute
+    return 9 * 60 + 15 <= minutes <= 15 * 60 + 30
+
+
+def _record_once(state: dict) -> None:
+    now = datetime.now(IST)
+    if not _market_open_now(now):
+        return
+    snap = bridge.snapshot()
+    price = (snap.get("ltp") or {}).get("NIFTY")
+    if price and not snap.get("quoteError"):
+        ts = time.time()
+        forecasts.add_tick(ts, float(price))
+        slot = now.hour * 60 + now.minute
+        if now.minute % 5 == 0 and state.get("slot") != slot:
+            recent = [p for _, p in forecasts.ticks_between(ts - 3600, ts)]
+            for h in HORIZONS:
+                forecasts.add_forecast(ts, h, make_band(float(price), recent, h))
+            state["slot"] = slot
+    forecasts.resolve_due(time.time())
+
+
+def _recorder_loop() -> None:
+    state: dict = {}
+    while True:
+        try:
+            _record_once(state)
+        except Exception as e:  # keep running; log only the error type
+            print(f"[forecast] {type(e).__name__}", flush=True)
+        time.sleep(60)
 
 
 @app.on_event("startup")
@@ -42,6 +81,8 @@ def startup() -> None:
     guard.init_schema()
     vault.init()
     journal.init()
+    forecasts.init()
+    threading.Thread(target=_recorder_loop, daemon=True).start()
 
 
 def _bearer(authorization: Optional[str]) -> Optional[str]:
@@ -125,13 +166,6 @@ def snapshot():
     return bridge.snapshot()
 
 
-@app.get("/api/orb", dependencies=[Depends(require_key)])
-def orb_levels(symbol: str = "NIFTY"):
-    if symbol not in ("NIFTY", "BANKNIFTY", "SENSEX"):
-        raise HTTPException(status_code=400, detail="unknown symbol")
-    return bridge.orb(symbol)
-
-
 @app.get("/api/risk/status", dependencies=[Depends(require_key)])
 def risk_status():
     return guard.status()
@@ -168,6 +202,29 @@ def journal_get():
 @app.post("/api/journal", dependencies=[Depends(require_key)])
 def journal_post(b: JournalPush):
     return {"saved": journal.upsert(b.records)}
+
+
+@app.get("/api/forecast", dependencies=[Depends(require_key)])
+def forecast_view():
+    open_rows = forecasts.open_forecasts()
+    scored = forecasts.recent_scored(limit=300)
+    return {
+        "open": [{"horizon": r["horizon"], "base": r["base"], "lo": r["lo"], "hi": r["hi"],
+                  "width": r["width"], "made_at": r["made_at"], "expires_at": r["expires_at"]}
+                 for r in open_rows],
+        "summary": {str(k): v for k, v in summarize_forecasts(scored).items()},
+        "recent": [{"horizon": r["horizon"], "lo": r["lo"], "hi": r["hi"], "width": r["width"],
+                    "status": r["status"], "inside": r["inside"], "actual": r["actual"],
+                    "expires_at": r["expires_at"]} for r in scored[:40]],
+        "server_time": time.time(),
+    }
+
+
+@app.get("/api/orb", dependencies=[Depends(require_key)])
+def orb_levels(symbol: str = "NIFTY"):
+    if symbol not in ("NIFTY", "BANKNIFTY", "SENSEX"):
+        raise HTTPException(status_code=400, detail="unknown symbol")
+    return bridge.orb(symbol)
 
 
 @app.get("/api/edge", dependencies=[Depends(require_key)])
