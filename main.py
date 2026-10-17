@@ -23,6 +23,8 @@ from sessions import SessionStore, SESSION_HOURS
 from journal_store import Journal
 from forecast import ForecastStore, HORIZONS, make_band, direction_from_prices, summarize as summarize_forecasts
 from signals import SignalLog
+import report as R
+from fastapi.responses import Response
 
 IST = timezone(timedelta(hours=5, minutes=30))
 API_KEY = os.environ.get("NOVA_API_KEY", "")
@@ -41,6 +43,7 @@ vault = Vault()
 journal = Journal()
 forecasts = ForecastStore()
 signal_log = SignalLog(forecasts)
+review_budget = R.ReviewBudget(os.path.join(os.environ.get("DATA_DIR", "./data"), "nova_forecast.db"))
 
 
 def _market_open_now(now: datetime) -> bool:
@@ -92,6 +95,7 @@ def startup() -> None:
     journal.init()
     forecasts.init()
     signal_log.init()
+    review_budget.init()
     threading.Thread(target=_recorder_loop, daemon=True).start()
 
 
@@ -272,6 +276,41 @@ def trades_open():
         rows = c.execute("SELECT id, symbol, direction, entry_price, stop_price, target_price, qty, lot_size, "
                          "risk_amount, opened_at FROM desk_trades WHERE status='OPEN' ORDER BY id DESC").fetchall()
     return {"open": [dict(r) for r in rows]}
+
+
+def _report_rows(days: int):
+    days = min(max(days, 1), 90)
+    return R.build_rows(forecasts.recent_scored(limit=5000), days, time.time())
+
+
+@app.get("/api/report/csv", dependencies=[Depends(require_key)])
+def report_csv(days: int = 30):
+    rows = _report_rows(days)
+    stamp = datetime.now(IST).strftime("%Y%m%d")
+    return Response(content=R.to_csv(rows), media_type="text/csv",
+                    headers={"Content-Disposition": f"attachment; filename=novaforge_report_{days}d_{stamp}.csv"})
+
+
+@app.get("/api/report/analysis", dependencies=[Depends(require_key)])
+def report_analysis(days: int = 30):
+    return R.analyse(_report_rows(days))
+
+
+@app.post("/api/report/review", dependencies=[Depends(require_key)])
+def report_review(days: int = 30):
+    month = datetime.now(IST).strftime("%Y-%m")
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        raise HTTPException(status_code=503, detail="AI review is not set up on the server")
+    if not review_budget.try_use(month):
+        raise HTTPException(status_code=429, detail=f"Monthly AI review limit reached ({R.AI_MONTHLY_LIMIT})")
+    summary = R.analyse(_report_rows(days))
+    try:
+        import anthropic
+        client = anthropic.Anthropic()
+        return {"review": R.ai_review(summary, client), "summary": summary}
+    except Exception as e:
+        print(f"[ai-review] {type(e).__name__}", flush=True)
+        raise HTTPException(status_code=502, detail="AI review failed right now")
 
 
 @app.get("/api/edge", dependencies=[Depends(require_key)])
