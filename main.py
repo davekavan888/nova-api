@@ -21,7 +21,7 @@ import ask
 from angel_bridge import AngelBridge
 from sessions import SessionStore, SESSION_HOURS
 from journal_store import Journal
-from forecast import ForecastStore, HORIZONS, make_band, summarize as summarize_forecasts
+from forecast import ForecastStore, HORIZONS, make_band, direction_from_prices, summarize as summarize_forecasts
 from signals import SignalLog
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -66,8 +66,10 @@ def _record_once(state: dict) -> None:
         slot = now.hour * 60 + now.minute
         if now.minute % 5 == 0 and state.get("slot") != slot:
             recent = [p for _, p in forecasts.ticks_between(ts - 3600, ts)]
+            window = [p for _, p in forecasts.ticks_between(ts - 900, ts)]
+            direction = direction_from_prices(window)
             for h in HORIZONS:
-                forecasts.add_forecast(ts, h, make_band(float(price), recent, h))
+                forecasts.add_forecast(ts, h, make_band(float(price), recent, h), direction)
             state["slot"] = slot
     forecasts.resolve_due(time.time())
     signal_log.resolve_due(time.time())
@@ -216,14 +218,28 @@ def journal_post(b: JournalPush):
 def forecast_view():
     open_rows = forecasts.open_forecasts()
     scored = forecasts.recent_scored(limit=300)
+
+    def direction_yes(r):
+        if r["status"] != "scored" or r["actual"] is None:
+            return None
+        return bool(r["actual"] > r["base"]) if r["direction"] == "CALL" else bool(r["actual"] < r["base"])
+
+    dir_summary = {}
+    for h in HORIZONS:
+        rows = [r for r in scored if r["horizon"] == h and direction_yes(r) is not None]
+        yes = sum(1 for r in rows if direction_yes(r))
+        dir_summary[str(h)] = {"n": len(rows), "yes": yes, "rate": round(yes / len(rows), 3) if rows else None}
     return {
-        "open": [{"horizon": r["horizon"], "base": r["base"], "lo": r["lo"], "hi": r["hi"],
-                  "width": r["width"], "made_at": r["made_at"], "expires_at": r["expires_at"]}
+        "open": [{"horizon": r["horizon"], "direction": r["direction"], "base": r["base"], "lo": r["lo"],
+                  "hi": r["hi"], "width": r["width"], "made_at": r["made_at"], "expires_at": r["expires_at"]}
                  for r in open_rows],
         "summary": {str(k): v for k, v in summarize_forecasts(scored).items()},
-        "recent": [{"horizon": r["horizon"], "lo": r["lo"], "hi": r["hi"], "width": r["width"],
-                    "status": r["status"], "inside": r["inside"], "actual": r["actual"],
-                    "expires_at": r["expires_at"]} for r in scored[:40]],
+        "direction_summary": dir_summary,
+        "recent": [{"made_at": r["made_at"], "expires_at": r["expires_at"], "horizon": r["horizon"],
+                    "direction": r["direction"], "base": r["base"], "lo": r["lo"], "hi": r["hi"],
+                    "actual": r["actual"], "status": r["status"],
+                    "range_yes": (bool(r["inside"]) if r["status"] == "scored" else None),
+                    "direction_yes": direction_yes(r)} for r in scored[:60]],
         "server_time": time.time(),
     }
 
@@ -245,6 +261,17 @@ def orb_levels(symbol: str = "NIFTY"):
     if symbol not in ("NIFTY", "BANKNIFTY", "SENSEX"):
         raise HTTPException(status_code=400, detail="unknown symbol")
     return bridge.orb(symbol)
+
+
+@app.get("/api/trades/open", dependencies=[Depends(require_key)])
+def trades_open():
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(guard.db_path, timeout=30)) as c:
+        c.row_factory = sqlite3.Row
+        rows = c.execute("SELECT id, symbol, direction, entry_price, stop_price, target_price, qty, lot_size, "
+                         "risk_amount, opened_at FROM desk_trades WHERE status='OPEN' ORDER BY id DESC").fetchall()
+    return {"open": [dict(r) for r in rows]}
 
 
 @app.get("/api/edge", dependencies=[Depends(require_key)])
