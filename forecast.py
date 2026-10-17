@@ -48,6 +48,14 @@ def make_band(last: float, prices: Sequence[float], horizon: int, z: float = Z_8
     }
 
 
+def direction_from_prices(prices: Sequence[float]) -> str:
+    """Simple, fixed rule: CALL if the price is at or above where the window started, else PUT.
+    It is a basic momentum rule. The logger measures how often it is right; it is not a proven edge."""
+    if len(prices) < 2:
+        return "CALL"
+    return "CALL" if prices[-1] >= prices[0] else "PUT"
+
+
 def nearest_price(ticks: Sequence[Tuple[float, float]], at: float, tolerance: float = 90.0) -> Optional[float]:
     best, best_d = None, None
     for ts, price in ticks:
@@ -102,6 +110,10 @@ class ForecastStore:
                 sigma_pct REAL, status TEXT NOT NULL DEFAULT 'open',
                 actual REAL, inside INTEGER, resolved_at REAL)""")
             c.execute("CREATE INDEX IF NOT EXISTS ix_fc_status ON forecasts(status, expires_at)")
+            try:
+                c.execute("ALTER TABLE forecasts ADD COLUMN direction TEXT")
+            except sqlite3.OperationalError:
+                pass  # column already exists
             c.commit()
 
     def add_tick(self, ts: float, price: float) -> None:
@@ -114,13 +126,13 @@ class ForecastStore:
             return [(r[0], r[1]) for r in c.execute(
                 "SELECT ts, price FROM ticks WHERE ts BETWEEN ? AND ? ORDER BY ts", (t0, t1)).fetchall()]
 
-    def add_forecast(self, made_at: float, horizon: int, band: Dict[str, float]) -> int:
+    def add_forecast(self, made_at: float, horizon: int, band: Dict[str, float], direction: str = "CALL") -> int:
         with closing(self._conn()) as c:
             cur = c.execute(
-                "INSERT INTO forecasts (made_at, expires_at, horizon, base, lo, hi, width, sigma_pct) "
-                "VALUES (?,?,?,?,?,?,?,?)",
+                "INSERT INTO forecasts (made_at, expires_at, horizon, base, lo, hi, width, sigma_pct, direction) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
                 (made_at, made_at + horizon * 60, horizon, band["base"], band["lo"], band["hi"],
-                 band["width"], band["sigma_pct"]))
+                 band["width"], band["sigma_pct"], direction))
             c.commit()
             return cur.lastrowid
 
