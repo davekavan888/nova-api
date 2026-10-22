@@ -23,6 +23,7 @@ from sessions import SessionStore, SESSION_HOURS
 from journal_store import Journal
 from forecast import ForecastStore, HORIZONS, make_band, direction_from_prices, summarize as summarize_forecasts
 from signals import SignalLog
+from datetime import datetime as _dt
 import report as R
 from fastapi.responses import Response
 
@@ -43,6 +44,12 @@ vault = Vault()
 journal = Journal()
 forecasts = ForecastStore()
 signal_log = SignalLog(forecasts)
+
+# Data-quality settings. Predictions before VALID_FROM came from a feed that could freeze,
+# so they are excluded from every report.
+VALID_FROM_TS = _dt.fromisoformat(os.environ.get("NOVA_VALID_FROM", "2026-10-19T00:00:00") + "+05:30").timestamp()
+STALE_READINGS = 5       # same price for this many minute readings = feed frozen
+CLOSE_MIN = 15 * 60 + 30 # a prediction must finish before the close
 review_budget = R.ReviewBudget(os.path.join(os.environ.get("DATA_DIR", "./data"), "nova_forecast.db"))
 
 
@@ -61,19 +68,31 @@ def _record_once(state: dict) -> None:
     price = (snap.get("ltp") or {}).get("NIFTY")
     if price and not snap.get("quoteError"):
         ts = time.time()
-        forecasts.add_tick(ts, float(price))
+        p = float(price)
+        forecasts.add_tick(ts, p)
+        # Stale-feed guard: an unchanged price for several minutes means the feed froze.
+        if state.get("last_price") == p:
+            state["same"] = state.get("same", 0) + 1
+        else:
+            state["same"], state["last_price"] = 0, p
+        stale = state["same"] >= STALE_READINGS
+        minutes = now.hour * 60 + now.minute
+        if stale:
+            print("[guard] feed looks frozen; no new predictions this minute", flush=True)
         # Automatic signal log: uses the server's own ORB levels, places no orders.
         orb = bridge.orb("NIFTY")
-        if orb.get("status") == "ok":
-            signal_log.step(state, ts, float(price), orb["high"], orb["low"], now.hour * 60 + now.minute)
-        slot = now.hour * 60 + now.minute
-        if now.minute % 5 == 0 and state.get("slot") != slot:
-            recent = [p for _, p in forecasts.ticks_between(ts - 3600, ts)]
-            window = [p for _, p in forecasts.ticks_between(ts - 900, ts)]
-            direction = direction_from_prices(window)
-            for h in HORIZONS:
-                forecasts.add_forecast(ts, h, make_band(float(price), recent, h), direction)
-            state["slot"] = slot
+        if orb.get("status") == "ok" and not stale:
+            signal_log.step(state, ts, p, orb["high"], orb["low"], minutes)
+        if not stale and now.minute % 5 == 0 and state.get("slot") != minutes:
+            # Only horizons that finish before the close.
+            allowed = [h for h in HORIZONS if minutes + h <= CLOSE_MIN]
+            if allowed:
+                recent = [x for _, x in forecasts.ticks_between(ts - 3600, ts)]
+                window = [x for _, x in forecasts.ticks_between(ts - 900, ts)]
+                direction = direction_from_prices(window)
+                for h in allowed:
+                    forecasts.add_forecast(ts, h, make_band(p, recent, h), direction)
+            state["slot"] = minutes
     forecasts.resolve_due(time.time())
     signal_log.resolve_due(time.time())
 
@@ -221,7 +240,7 @@ def journal_post(b: JournalPush):
 @app.get("/api/forecast", dependencies=[Depends(require_key)])
 def forecast_view():
     open_rows = forecasts.open_forecasts()
-    scored = forecasts.recent_scored(limit=300)
+    scored = _clean_scored(300)
 
     def direction_yes(r):
         if r["status"] != "scored" or r["actual"] is None:
@@ -232,7 +251,10 @@ def forecast_view():
     for h in HORIZONS:
         rows = [r for r in scored if r["horizon"] == h and direction_yes(r) is not None]
         yes = sum(1 for r in rows if direction_yes(r))
-        dir_summary[str(h)] = {"n": len(rows), "yes": yes, "rate": round(yes / len(rows), 3) if rows else None}
+        rate = round(yes / len(rows), 3) if rows else None
+        dir_summary[str(h)] = {"n": len(rows), "yes": yes, "rate": rate,
+                               "vs_coin_flip": round(rate - 0.5, 3) if rate is not None else None,
+                               "baseline": 0.5}
     return {
         "open": [{"horizon": r["horizon"], "direction": r["direction"], "base": r["base"], "lo": r["lo"],
                   "hi": r["hi"], "width": r["width"], "made_at": r["made_at"], "expires_at": r["expires_at"]}
@@ -278,9 +300,14 @@ def trades_open():
     return {"open": [dict(r) for r in rows]}
 
 
+def _clean_scored(limit: int = 300):
+    return [r for r in forecasts.recent_scored(limit=limit) if r["made_at"] >= VALID_FROM_TS]
+
+
 def _report_rows(days: int):
     days = min(max(days, 1), 90)
-    return R.build_rows(forecasts.recent_scored(limit=5000), days, time.time())
+    return R.build_rows([r for r in forecasts.recent_scored(limit=5000) if r["made_at"] >= VALID_FROM_TS],
+                        days, time.time())
 
 
 @app.get("/api/report/csv", dependencies=[Depends(require_key)])
