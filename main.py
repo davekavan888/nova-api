@@ -240,7 +240,7 @@ def journal_post(b: JournalPush):
 @app.get("/api/forecast", dependencies=[Depends(require_key)])
 def forecast_view():
     open_rows = forecasts.open_forecasts()
-    scored = _clean_scored(300)
+    scored = _clean_scored(5000)
 
     def direction_yes(r):
         if r["status"] != "scored" or r["actual"] is None:
@@ -265,7 +265,7 @@ def forecast_view():
                     "direction": r["direction"], "base": r["base"], "lo": r["lo"], "hi": r["hi"],
                     "actual": r["actual"], "status": r["status"],
                     "range_yes": (bool(r["inside"]) if r["status"] == "scored" else None),
-                    "direction_yes": direction_yes(r)} for r in scored[:60]],
+                    "direction_yes": direction_yes(r)} for r in scored[:5000]],
         "server_time": time.time(),
     }
 
