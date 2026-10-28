@@ -117,6 +117,7 @@ def startup() -> None:
     signal_log.init()
     review_budget.init()
     threading.Thread(target=_recorder_loop, daemon=True).start()
+    threading.Thread(target=_master_loop, daemon=True).start()
 
 
 def _bearer(authorization: Optional[str]) -> Optional[str]:
@@ -344,15 +345,26 @@ def report_review(days: int = 30):
 _master_cache = {"at": 0.0, "rows": []}
 
 
-def _scrip_master():
-    """Angel's daily instrument list, cached for 12 hours."""
-    if not _master_cache["rows"] or time.time() - _master_cache["at"] > 12 * 3600:
-        import json
-        import urllib.request
-        with urllib.request.urlopen(OL.SCRIP_MASTER_URL, timeout=30) as resp:
-            _master_cache["rows"] = json.loads(resp.read().decode())
+def _load_master_once() -> None:
+    """Downloads Angel's instrument list (about 40 MB). Can be slow, so it runs in the background."""
+    import json
+    import urllib.request
+    with urllib.request.urlopen(OL.SCRIP_MASTER_URL, timeout=180) as resp:
+        rows = json.loads(resp.read().decode())
+    if rows:
+        _master_cache["rows"] = rows
         _master_cache["at"] = time.time()
-    return _master_cache["rows"]
+
+
+def _master_loop() -> None:
+    while True:
+        try:
+            if not _master_cache["rows"] or time.time() - _master_cache["at"] > 12 * 3600:
+                _load_master_once()
+                print("[master] instrument list loaded", flush=True)
+        except Exception as e:
+            print(f"[master] {type(e).__name__}", flush=True)
+        time.sleep(600)
 
 
 @app.get("/api/premium", dependencies=[Depends(require_key)])
@@ -362,11 +374,13 @@ def premium(strike: float, side: str = "PUT"):
         raise HTTPException(status_code=400, detail="side must be CALL or PUT")
     if not (1000 <= strike <= 100000):
         raise HTTPException(status_code=400, detail="strike looks wrong")
+    if not _master_cache["rows"]:
+        raise HTTPException(status_code=503, detail="Instrument list is loading. Try again in a minute.")
     try:
         with bridge._lock:
             bridge._ensure_session()
             api = bridge._api
-        return OL.get_option_quote(api, _scrip_master(), strike, side, datetime.now(IST).date())
+        return OL.get_option_quote(api, _master_cache["rows"], strike, side, datetime.now(IST).date())
     except Exception as e:
         print(f"[premium] {type(e).__name__}", flush=True)
         raise HTTPException(status_code=502, detail="Premium not available right now")
