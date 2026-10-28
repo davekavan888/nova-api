@@ -23,6 +23,7 @@ from sessions import SessionStore, SESSION_HOURS
 from journal_store import Journal
 from forecast import ForecastStore, HORIZONS, make_band, direction_from_prices, summarize as summarize_forecasts
 from signals import SignalLog
+import option_lookup as OL
 from datetime import datetime as _dt
 import report as R
 from fastapi.responses import Response
@@ -338,6 +339,37 @@ def report_review(days: int = 30):
     except Exception as e:
         print(f"[ai-review] {type(e).__name__}", flush=True)
         raise HTTPException(status_code=502, detail="AI review failed right now")
+
+
+_master_cache = {"at": 0.0, "rows": []}
+
+
+def _scrip_master():
+    """Angel's daily instrument list, cached for 12 hours."""
+    if not _master_cache["rows"] or time.time() - _master_cache["at"] > 12 * 3600:
+        import json
+        import urllib.request
+        with urllib.request.urlopen(OL.SCRIP_MASTER_URL, timeout=30) as resp:
+            _master_cache["rows"] = json.loads(resp.read().decode())
+        _master_cache["at"] = time.time()
+    return _master_cache["rows"]
+
+
+@app.get("/api/premium", dependencies=[Depends(require_key)])
+def premium(strike: float, side: str = "PUT"):
+    side = side.upper()
+    if side not in ("CALL", "PUT"):
+        raise HTTPException(status_code=400, detail="side must be CALL or PUT")
+    if not (1000 <= strike <= 100000):
+        raise HTTPException(status_code=400, detail="strike looks wrong")
+    try:
+        with bridge._lock:
+            bridge._ensure_session()
+            api = bridge._api
+        return OL.get_option_quote(api, _scrip_master(), strike, side, datetime.now(IST).date())
+    except Exception as e:
+        print(f"[premium] {type(e).__name__}", flush=True)
+        raise HTTPException(status_code=502, detail="Premium not available right now")
 
 
 @app.get("/api/edge", dependencies=[Depends(require_key)])
