@@ -5,7 +5,12 @@ how much to trust a hit rate, how it compares with lazy rules, and what it means
 in rupees.
 
 Direction rows use: pred in {"CALL", "PUT"}, actual in {"UP", "DOWN", None}.
-Rows with actual None (flat / unresolved / stale feed) are skipped.
+Rows with actual None (flat / unresolved) are skipped.
+
+Overlap: predictions are made every few minutes but look several minutes ahead,
+so neighbouring rows share most of their outcome. Pass horizon_min and the ranges
+are widened as if only the roughly independent (non-overlapping) windows counted.
+Rows inside one trading day also tend to move together, so days matter more than rows.
 """
 from __future__ import annotations
 
@@ -14,8 +19,8 @@ from collections import defaultdict
 from typing import Callable, Iterable, Sequence
 
 Z95 = 1.96
-MIN_ROWS_VERDICT = 30     # below this, no verdict at all
-MIN_ROWS_BUCKET = 100     # below this, a bucket (time slot, regime...) is hidden
+MIN_ROWS_VERDICT = 30     # below this (effective) count, no verdict at all
+MIN_ROWS_BUCKET = 100     # below this many raw rows, a bucket is hidden
 
 
 def wilson_interval(hits: int, n: int, z: float = Z95) -> tuple[float, float]:
@@ -30,15 +35,30 @@ def wilson_interval(hits: int, n: int, z: float = Z95) -> tuple[float, float]:
     return (max(0.0, centre - margin), min(1.0, centre + margin))
 
 
+def effective_counts(hits: int, n: int, horizon_min: float | None = None,
+                     step_min: float = 5) -> tuple[int, int]:
+    """Scale counts down to roughly independent windows.
+
+    A 30-minute prediction made every 5 minutes overlaps its neighbours, so only
+    about one row in six is new information.
+    """
+    if not horizon_min or horizon_min <= step_min or n <= 0:
+        return hits, n
+    n_eff = max(1, round(n * step_min / horizon_min))
+    return round(hits * n_eff / n), n_eff
+
+
 def hit_rate_summary(hits: int, n: int, reference: float = 0.5,
                      reference_name: str = "a coin flip",
-                     min_rows: int = MIN_ROWS_VERDICT) -> dict:
+                     min_rows: int = MIN_ROWS_VERDICT,
+                     horizon_min: float | None = None, step_min: float = 5) -> dict:
     """Hit rate + range + plain-English verdict against a reference rate."""
-    low, high = wilson_interval(hits, n)
+    h_eff, n_eff = effective_counts(hits, n, horizon_min, step_min)
+    low, high = wilson_interval(h_eff, n_eff)
     rate = hits / n if n else 0.0
-    if n < min_rows:
+    if n_eff < min_rows:
         code = "too_few"
-        text = f"Only {n} rows - too few to judge (need {min_rows}+)."
+        text = f"Only {n_eff} independent windows ({n} rows) - too few to judge (need {min_rows}+)."
     elif low > reference:
         code = "above"
         text = f"Above {reference_name} at 95% confidence. Keep measuring on new days."
@@ -48,11 +68,12 @@ def hit_rate_summary(hits: int, n: int, reference: float = 0.5,
     else:
         code = "inconclusive"
         text = f"Not proven different from {reference_name}."
-    return {"hits": hits, "n": n, "rate": rate, "low": low, "high": high,
-            "verdict": code, "text": text}
+    return {"hits": hits, "n": n, "n_effective": n_eff, "rate": rate,
+            "low": low, "high": high, "verdict": code, "text": text}
 
 
-def baseline_comparison(rows: Sequence[tuple[str, str | None]]) -> dict:
+def baseline_comparison(rows: Sequence[tuple[str, str | None]],
+                        horizon_min: float | None = None, step_min: float = 5) -> dict:
     """Compare a rule with lazy baselines on the same chronological rows.
 
     rows: [(pred, actual), ...] oldest first.
@@ -60,19 +81,23 @@ def baseline_comparison(rows: Sequence[tuple[str, str | None]]) -> dict:
     """
     resolved = [(p, a) for p, a in rows if a in ("UP", "DOWN") and p in ("CALL", "PUT")]
     n = len(resolved)
+    kw = {"horizon_min": horizon_min, "step_min": step_min}
     rule_hits = sum(1 for p, a in resolved if (p == "CALL") == (a == "UP"))
     up = sum(1 for _, a in resolved if a == "UP")
     repeat_hits = sum(1 for i in range(1, n) if resolved[i][1] == resolved[i - 1][1])
     out = {
-        "rule": hit_rate_summary(rule_hits, n),
-        "always_call": hit_rate_summary(up, n, reference_name="the rule"),
-        "always_put": hit_rate_summary(n - up, n, reference_name="the rule"),
-        "repeat_last": hit_rate_summary(repeat_hits, max(n - 1, 0), reference_name="the rule"),
+        "rule": hit_rate_summary(rule_hits, n, **kw),
+        "always_call": hit_rate_summary(up, n, reference_name="the rule", **kw),
+        "always_put": hit_rate_summary(n - up, n, reference_name="the rule", **kw),
+        "repeat_last": hit_rate_summary(repeat_hits, max(n - 1, 0), reference_name="the rule", **kw),
     }
-    best_name, best_rate = max(
-        ((k, out[k]["rate"]) for k in ("always_call", "always_put", "repeat_last")),
-        key=lambda kv: kv[1],
-    ) if n else ("none", 0.0)
+    if n:
+        best_name, best_rate = max(
+            ((k, out[k]["rate"]) for k in ("always_call", "always_put", "repeat_last")),
+            key=lambda kv: kv[1],
+        )
+    else:
+        best_name, best_rate = "none", 0.0
     out["best_baseline"] = best_name
     out["rule_beats_best_baseline"] = bool(n) and out["rule"]["rate"] > best_rate
     out["note"] = ("A gap of a few points is within noise at this sample size; "
@@ -99,35 +124,46 @@ def expected_value_per_trade(hit_rate: float, reward_to_risk: float,
 
 def expected_value_range(hits: int, n: int, reward_to_risk: float,
                          risk_rupees: float = 2250.0,
-                         cost_rupees: float = 0.0) -> dict:
+                         cost_rupees: float = 0.0,
+                         horizon_min: float | None = None, step_min: float = 5) -> dict:
     """EV per trade at the low / observed / high end of the hit-rate range."""
-    low, high = wilson_interval(hits, n)
+    h_eff, n_eff = effective_counts(hits, n, horizon_min, step_min)
+    low, high = wilson_interval(h_eff, n_eff)
     rate = hits / n if n else 0.0
     f = lambda p: expected_value_per_trade(p, reward_to_risk, risk_rupees, cost_rupees)
     return {"low": f(low), "point": f(rate), "high": f(high),
             "breakeven_rate": breakeven_hit_rate(reward_to_risk, cost_rupees / risk_rupees)}
 
 
-def calibration_check(claimed: float, inside_flags: Iterable[bool],
-                      min_rows: int = MIN_ROWS_VERDICT) -> dict:
-    """Did a range forecast that claims e.g. 80% really hold about 80% of the time?"""
+def calibration_check(claimed: float | None, inside_flags: Iterable[bool],
+                      min_rows: int = MIN_ROWS_VERDICT,
+                      horizon_min: float | None = None, step_min: float = 5) -> dict:
+    """How often did a forecast range hold, and does that match what it claims?
+
+    With claimed=None only the observed coverage and its range are returned.
+    """
     flags = list(inside_flags)
     n, hits = len(flags), sum(1 for f in flags if f)
-    low, high = wilson_interval(hits, n)
-    if n < min_rows:
-        code, text = "too_few", f"Only {n} forecasts - too few to judge."
+    h_eff, n_eff = effective_counts(hits, n, horizon_min, step_min)
+    low, high = wilson_interval(h_eff, n_eff)
+    observed = hits / n if n else 0.0
+    if n_eff < min_rows:
+        code, text = "too_few", f"Only {n_eff} independent windows ({n} forecasts) - too few to judge."
+    elif claimed is None:
+        code, text = "observed_only", "Observed coverage shown; no claimed rate set to compare with."
     elif high < claimed:
         code, text = "too_narrow", "Held less often than claimed - bands are too narrow."
     elif low > claimed:
         code, text = "too_wide", "Held more often than claimed - bands are wider than needed."
     else:
         code, text = "consistent", "Consistent with the claimed rate."
-    return {"claimed": claimed, "observed": hits / n if n else 0.0,
-            "low": low, "high": high, "n": n, "verdict": code, "text": text}
+    return {"claimed": claimed, "observed": observed, "low": low, "high": high,
+            "n": n, "n_effective": n_eff, "verdict": code, "text": text}
 
 
 def bucket_report(rows: Iterable, key: Callable, success: Callable,
-                  min_rows: int = MIN_ROWS_BUCKET) -> dict:
+                  min_rows: int = MIN_ROWS_BUCKET,
+                  horizon_min: float | None = None, step_min: float = 5) -> dict:
     """Hit rate per bucket (time slot, regime, expiry day...). Small buckets stay hidden."""
     groups: dict = defaultdict(lambda: [0, 0])
     for r in rows:
@@ -141,7 +177,8 @@ def bucket_report(rows: Iterable, key: Callable, success: Callable,
             buckets.append({"bucket": k, "n": n, "hidden": True,
                             "text": f"{n} rows - hidden until {min_rows}."})
         else:
-            buckets.append({"bucket": k, "hidden": False, **hit_rate_summary(hits, n)})
+            buckets.append({"bucket": k, "hidden": False,
+                            **hit_rate_summary(hits, n, horizon_min=horizon_min, step_min=step_min)})
     shown = sum(1 for b in buckets if not b["hidden"])
     warning = ("With several buckets, one often looks good by chance. "
                "Confirm any promising bucket on new days before trusting it.") if shown > 1 else ""
