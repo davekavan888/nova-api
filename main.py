@@ -325,6 +325,12 @@ def report_analysis(days: int = 30):
     return R.analyse(_report_rows(days))
 
 
+@app.get("/api/report/reliability", dependencies=[Depends(require_key)])
+def report_reliability(days: int = 30):
+    """How much to trust the hit rates: ranges, lazy-rule baselines, break-even, window buckets."""
+    return R.reliability(_report_rows(days))
+
+
 @app.post("/api/report/review", dependencies=[Depends(require_key)])
 def report_review(days: int = 30):
     month = datetime.now(IST).strftime("%Y-%m")
