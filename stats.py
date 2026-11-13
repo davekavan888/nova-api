@@ -1,4 +1,4 @@
-v"""stats.py - honest measurement helpers for the NOVAFORGE Report Card.
+"""stats.py - honest measurement helpers for the NOVAFORGE Report Card.
 
 Pure Python, no dependencies. Nothing here predicts anything; it only tells you
 how much to trust a hit rate, how it compares with lazy rules, and what it means
