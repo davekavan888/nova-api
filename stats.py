@@ -1,4 +1,4 @@
-"""stats.py - honest measurement helpers for the NOVAFORGE Report Card.
+v"""stats.py - honest measurement helpers for the NOVAFORGE Report Card.
 
 Pure Python, no dependencies. Nothing here predicts anything; it only tells you
 how much to trust a hit rate, how it compares with lazy rules, and what it means
@@ -76,20 +76,33 @@ def baseline_comparison(rows: Sequence[tuple[str, str | None]],
                         horizon_min: float | None = None, step_min: float = 5) -> dict:
     """Compare a rule with lazy baselines on the same chronological rows.
 
-    rows: [(pred, actual), ...] oldest first.
-    Baselines: always CALL, always PUT, repeat the previous resolved move.
+    rows: [(pred, actual), ...] oldest first, one row per prediction slot.
+    Baselines: always CALL, always PUT, repeat the last move that was already KNOWN.
+
+    "Known" matters: a prediction made now looking `horizon_min` ahead cannot see the
+    outcome of a prediction made one slot earlier, because that one has not finished yet.
+    So repeat_last looks back horizon_min / step_min slots, not one slot. Looking back
+    only one slot would use the future and flatter the baseline.
     """
+    kw = {"horizon_min": horizon_min, "step_min": step_min}
     resolved = [(p, a) for p, a in rows if a in ("UP", "DOWN") and p in ("CALL", "PUT")]
     n = len(resolved)
-    kw = {"horizon_min": horizon_min, "step_min": step_min}
     rule_hits = sum(1 for p, a in resolved if (p == "CALL") == (a == "UP"))
     up = sum(1 for _, a in resolved if a == "UP")
-    repeat_hits = sum(1 for i in range(1, n) if resolved[i][1] == resolved[i - 1][1])
+
+    lag = max(1, round(horizon_min / step_min)) if horizon_min else 1
+    rep_n = rep_hits = 0
+    for i in range(lag, len(rows)):
+        a, b = rows[i][1], rows[i - lag][1]
+        if a in ("UP", "DOWN") and b in ("UP", "DOWN"):
+            rep_n += 1
+            rep_hits += 1 if a == b else 0
+
     out = {
         "rule": hit_rate_summary(rule_hits, n, **kw),
         "always_call": hit_rate_summary(up, n, reference_name="the rule", **kw),
         "always_put": hit_rate_summary(n - up, n, reference_name="the rule", **kw),
-        "repeat_last": hit_rate_summary(repeat_hits, max(n - 1, 0), reference_name="the rule", **kw),
+        "repeat_last": hit_rate_summary(rep_hits, rep_n, reference_name="the rule", **kw),
     }
     if n:
         best_name, best_rate = max(
