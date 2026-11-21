@@ -49,7 +49,7 @@ signal_log = SignalLog(forecasts)
 # Data-quality settings. Predictions before VALID_FROM came from a feed that could freeze,
 # so they are excluded from every report.
 VALID_FROM_TS = _dt.fromisoformat(os.environ.get("NOVA_VALID_FROM", "2026-10-19T00:00:00") + "+05:30").timestamp()
-STALE_READINGS = 5       # same price for this many minute readings = feed frozen
+STALE_READINGS = 2       # same price for this many minute readings = feed frozen
 CLOSE_MIN = 15 * 60 + 30 # a prediction must finish before the close
 review_budget = R.ReviewBudget(os.path.join(os.environ.get("DATA_DIR", "./data"), "nova_forecast.db"))
 
