@@ -297,6 +297,12 @@ def stretch_view():
     return CD.stretch_report(forecasts, time.time())
 
 
+@app.get("/api/feed", dependencies=[Depends(require_key)])
+def feed_view():
+    """Health of the price feed, for the status light in the header."""
+    return CD.feed_status(forecasts, time.time(), _market_open_now(datetime.now(IST)))
+
+
 @app.get("/api/orb", dependencies=[Depends(require_key)])
 def orb_levels(symbol: str = "NIFTY"):
     if symbol not in ("NIFTY", "BANKNIFTY", "SENSEX"):
