@@ -207,3 +207,25 @@ def chart(store: Any, now: float, valid_from: float) -> Dict[str, Any]:
     return {"session": session, "is_today": session == _day(now),
             "ticks": [[round(ts), p] for ts, p in days[session]],
             "forecasts": out, "stretch": stretch_now(days), "server_time": now}
+
+
+STALE_SAME = 3        # same price on this many readings in a row looks frozen (matches the recorder's guard)
+LATE_SECONDS = 150    # no new price for this long during market hours = feed late
+
+
+def feed_status(store: Any, now: float, market_open: bool) -> Dict[str, Any]:
+    """One word on how healthy the price feed is: live, frozen, late, closed or no_data."""
+    with closing(store._conn()) as c:
+        rows = c.execute("SELECT ts, price FROM ticks ORDER BY ts DESC LIMIT ?", (STALE_SAME,)).fetchall()
+    if not rows:
+        return {"state": "no_data", "text": "No prices saved yet", "last_ts": None, "age_s": None}
+    last_ts = rows[0][0]
+    age = now - last_ts
+    base = {"last_ts": last_ts, "age_s": round(age)}
+    if not market_open:
+        return {**base, "state": "closed", "text": "Market closed"}
+    if age > LATE_SECONDS:
+        return {**base, "state": "late", "text": f"No new price for {max(1, round(age / 60))} min"}
+    if len(rows) == STALE_SAME and len({p for _, p in rows}) == 1:
+        return {**base, "state": "frozen", "text": f"Price unchanged for {STALE_SAME} readings"}
+    return {**base, "state": "live", "text": "Feed live"}
