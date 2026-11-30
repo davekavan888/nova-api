@@ -27,6 +27,7 @@ import option_lookup as OL
 from datetime import datetime as _dt
 import report as R
 import chartdata as CD
+import alerts as AL
 from fastapi.responses import Response
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -46,6 +47,7 @@ vault = Vault()
 journal = Journal()
 forecasts = ForecastStore()
 signal_log = SignalLog(forecasts)
+alerter = AL.AlertBot()
 
 # Data-quality settings. Predictions before VALID_FROM came from a feed that could freeze,
 # so they are excluded from every report.
@@ -85,6 +87,10 @@ def _record_once(state: dict) -> None:
         orb = bridge.orb("NIFTY")
         if orb.get("status") == "ok" and not stale:
             signal_log.step(state, ts, p, orb["high"], orb["low"], minutes)
+            try:   # an alert problem must never stop the recorder
+                alerter.check(now.strftime("%Y-%m-%d"), ts, p, orb["high"], orb["low"], minutes)
+            except Exception as e:
+                print(f"[alert] {type(e).__name__}", flush=True)
         if not stale and now.minute % 5 == 0 and state.get("slot") != minutes:
             # Only horizons that finish before the close.
             allowed = [h for h in HORIZONS if minutes + h <= CLOSE_MIN]
@@ -301,6 +307,16 @@ def stretch_view():
 def feed_view():
     """Health of the price feed, for the status light in the header."""
     return CD.feed_status(forecasts, time.time(), _market_open_now(datetime.now(IST)))
+
+
+@app.get("/api/alerts/status", dependencies=[Depends(require_key)])
+def alerts_status():
+    return alerter.status(datetime.now(IST).strftime("%Y-%m-%d"))
+
+
+@app.post("/api/alerts/test", dependencies=[Depends(require_key)])
+def alerts_test():
+    return alerter.test(time.time(), datetime.now(IST).strftime("%Y-%m-%d"))
 
 
 @app.get("/api/orb", dependencies=[Depends(require_key)])
