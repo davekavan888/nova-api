@@ -1,178 +1,94 @@
-"""
-NOVAFORGE alerts + feed status. New file; uses only the standard library.
+"""Telegram alerts for CALL / PUT SETUP changes. It only sends a message; it never places orders.
 
-Telegram setup (do this privately, never paste the token in chat):
-  Railway > nova-api > Variables:
-    TELEGRAM_BOT_TOKEN = <token from @BotFather>
-    TELEGRAM_CHAT_ID   = <your chat id>
+Same rule as the Trade Desk status: price beyond the ORB level by BUFFER points on CONFIRM readings
+in a row. An alert fires once per setup, then stays quiet until the setup changes. If the cooldown or daily cap
+blocks it, it is sent as soon as allowed, provided the setup still holds. Limits: one alert per cooldown, a daily cap, and only between 9:31 and 15:00 IST.
 
-Rules enforced here (all in SETTINGS):
-- Silent unless 6 of 7 indicators agree, the market is not choppy and the feed is fresh.
-- Only between 09:45 and 15:00 IST on weekdays, never inside an event mute window.
-- 30-minute cooldown, at most 5 alerts a day, and an alert is valid for 10 minutes.
-- One short "weakening" note if the view fades after an alert.
-- paper_mode=True tags every message [PAPER]. Keep it True until the Report Card
-  has reviewed 30 clean trading days, as per your own decision.
-Counters are saved under DATA_DIR so a Railway restart does not reset them.
+Needs two Railway variables: TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID. Without them nothing is sent.
+The token is never printed or logged.
 """
+from __future__ import annotations
+
 import json
 import os
-import urllib.parse
 import urllib.request
-from datetime import datetime, time as dtime, timedelta
-from zoneinfo import ZoneInfo
+from typing import Any, Dict, Optional
 
-IST = ZoneInfo("Asia/Kolkata")
-
-SETTINGS = {
-    "paper_mode": True,
-    "min_agree": 6,
-    "cooldown_min": 30,
-    "max_alerts_per_day": 5,
-    "valid_for_min": 10,
-    "earliest": (9, 45),
-    "latest": (15, 0),
-    # Fill in RBI, Fed, inflation or results windows, for example:
-    # {"date": "2026-12-05", "from": "09:45", "to": "11:30"}
-    "mute_windows": [],
-}
+BUFFER = float(os.environ.get("NOVA_ALERT_BUFFER", "5"))
+CONFIRM = 2
+COOLDOWN_MIN = int(os.environ.get("NOVA_ALERT_COOLDOWN_MIN", "30"))
+MAX_PER_DAY = int(os.environ.get("NOVA_ALERT_MAX_PER_DAY", "5"))
+START_MIN, END_MIN = 9 * 60 + 31, 15 * 60
+TEST_GAP_SEC = 10
 
 
-def _state_path():
-    return os.path.join(os.getenv("DATA_DIR", "/data"), "alert_state.json")
+class AlertBot:
+    def __init__(self) -> None:
+        self.token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+        self.chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+        self.dir, self.count, self.alerted = "WAIT", 0, False
+        self.last_sent, self.day, self.sent_today = 0.0, "", 0
+        self.last_error = ""
+        self.last_test = 0.0
 
+    def configured(self) -> bool:
+        return bool(self.token and self.chat)
 
-def _load(today):
-    try:
-        with open(_state_path()) as f:
-            st = json.load(f)
-        if st.get("date") == today:
-            return st
-    except Exception:
-        pass
-    return {"date": today, "count": 0, "last_sent": None, "active": None}
+    def send(self, text: str) -> bool:
+        if not self.configured():
+            return False
+        try:
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{self.token}/sendMessage",
+                data=json.dumps({"chat_id": self.chat, "text": text}).encode(),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                ok = r.status == 200
+            self.last_error = "" if ok else "Telegram refused the message"
+            return ok
+        except Exception as e:      # never include the URL: it holds the token
+            self.last_error = f"{type(e).__name__} {getattr(e, 'code', '')}".strip()
+            return False
 
+    def check(self, day: str, ts: float, price: float, high: float, low: float, minutes: int) -> Optional[str]:
+        """Feed one minute reading. Returns CALL or PUT if an alert was sent."""
+        if not self.configured():
+            return None
+        if not (START_MIN <= minutes <= END_MIN):
+            self.dir, self.count, self.alerted = "WAIT", 0, False
+            return None
+        raw = "CALL" if price > high + BUFFER else "PUT" if price < low - BUFFER else "WAIT"
+        if raw == self.dir:
+            self.count += 1
+        else:
+            self.dir, self.count, self.alerted = raw, 1, False
+        if raw == "WAIT" or self.count < CONFIRM or self.alerted:
+            return None
+        if day != self.day:
+            self.day, self.sent_today = day, 0
+        if self.sent_today >= MAX_PER_DAY or ts - self.last_sent < COOLDOWN_MIN * 60:
+            return None
+        level = high if raw == "CALL" else low
+        text = (f"NOVAFORGE {raw} SETUP\n"
+                f"NIFTY {price:.1f} is {abs(price - level):.0f} pts {'above the ORB high' if raw == 'CALL' else 'below the ORB low'} "
+                f"({level:.1f}), held for {self.count} readings.\n"
+                "A setup is not an order. Check your own rules and risk limits before acting.\n"
+                "Decision support only, not investment advice.")
+        if self.send(text):
+            self.last_sent, self.sent_today, self.alerted = ts, self.sent_today + 1, True
+            return raw
+        return None
 
-def _save(st):
-    try:
-        os.makedirs(os.path.dirname(_state_path()), exist_ok=True)
-        with open(_state_path(), "w") as f:
-            json.dump(st, f)
-    except Exception:
-        pass
+    def status(self, day: str) -> Dict[str, Any]:
+        return {"configured": self.configured(), "sent_today": self.sent_today if self.day == day else 0,
+                "max_per_day": MAX_PER_DAY, "cooldown_min": COOLDOWN_MIN,
+                "last_sent": self.last_sent or None, "last_error": self.last_error}
 
-
-def send_telegram(text):
-    """Returns (ok, info). Never logs the token."""
-    token, chat = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
-    if not token or not chat:
-        return False, "Telegram is not configured (missing env variables)."
-    try:
-        data = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
-        req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data)
-        with urllib.request.urlopen(req, timeout=10) as r:
-            return (r.status == 200), f"HTTP {r.status}"
-    except Exception as e:
-        return False, f"Telegram send failed: {type(e).__name__}"
-
-
-def _in_window(now, s):
-    if now.weekday() >= 5:
-        return False
-    return dtime(*s["earliest"]) <= now.time() <= dtime(*s["latest"])
-
-
-def _muted(now, s):
-    for w in s["mute_windows"]:
-        if w.get("date") == now.strftime("%Y-%m-%d"):
-            a = dtime(*map(int, w["from"].split(":")))
-            b = dtime(*map(int, w["to"].split(":")))
-            if a <= now.time() <= b:
-                return True
-    return False
-
-
-def _message(res, s, now):
-    tag = "[PAPER] " if s["paper_mode"] else ""
-    want = 1 if res["lean"] == "CALL" else -1
-    lines = [
-        f"{tag}{res['lean']} pressure: {res['agree']} of {res['available']} indicators agree",
-        f"NIFTY {res['price']:.1f} at {now.strftime('%H:%M')} IST",
-    ]
-    if res.get("cancel_level"):
-        word = "below" if res["lean"] == "CALL" else "above"
-        lines.append(f"This view is cancelled if price closes back {word} {res['cancel_level']:.1f}")
-    why = [v["reason"] for v in res["votes"] if v["vote"] == want]
-    lines.append("Why: " + " ".join(why))
-    lines.append(f"Valid for about {s['valid_for_min']} minutes. Open the desk and check your plan "
-                 "and limits first. This is not an order.")
-    return "\n".join(lines)
-
-
-def maybe_alert(result, feed_fresh=True, now=None, send=None, settings=None):
-    """Call once a minute with the output of confluence.analyse()."""
-    s = dict(SETTINGS)
-    if settings:
-        s.update(settings)
-    now = now or datetime.now(IST)
-    send = send or send_telegram
-    st = _load(now.strftime("%Y-%m-%d"))
-
-    act = st.get("active")
-    if act and now - datetime.fromisoformat(act["sent_at"]) > timedelta(minutes=s["valid_for_min"]):
-        st["active"] = act = None
-
-    # Weakening note, once per alert
-    if act and not act.get("weak_sent") and result["lean"] != act["lean"]:
-        ok, info = send(f"{'[PAPER] ' if s['paper_mode'] else ''}Setup weakening: the earlier "
-                        f"{act['lean']} view no longer has agreement ({result['lean']}). "
-                        "Re-check the desk before acting.")
-        if ok:
-            act["weak_sent"] = True
-            _save(st)
-        return {"action": "weakening", "ok": ok, "info": info}
-
-    why = None
-    if not feed_fresh:
-        why = "feed is not fresh"
-    elif not _in_window(now, s):
-        why = "outside the alert window"
-    elif _muted(now, s):
-        why = "event mute window"
-    elif result["lean"] not in ("CALL", "PUT"):
-        why = "no clear lean"
-    elif result["chop"]:
-        why = "market is choppy"
-    elif result["agree"] < s["min_agree"]:
-        why = f"only {result['agree']} votes agree, need {s['min_agree']}"
-    elif st["count"] >= s["max_alerts_per_day"]:
-        why = "daily alert cap reached"
-    elif st["last_sent"] and now - datetime.fromisoformat(st["last_sent"]) < timedelta(minutes=s["cooldown_min"]):
-        why = "cooldown"
-    if why:
-        return {"action": "none", "why": why}
-
-    ok, info = send(_message(result, s, now))
-    if ok:
-        st["count"] += 1
-        st["last_sent"] = now.isoformat()
-        st["active"] = {"lean": result["lean"], "sent_at": now.isoformat(), "weak_sent": False}
-        _save(st)
-    return {"action": "sent" if ok else "send_failed", "ok": ok, "info": info}
-
-
-def feed_status(last_tick_time, recent_prices, now=None):
-    """LIVE / STALE / CLOSED for the feed-status light.
-    last_tick_time: tz-aware datetime of the newest price. recent_prices: last few minute prices.
-    NSE holidays are not handled; on a holiday this shows STALE during market hours."""
-    now = now or datetime.now(IST)
-    if now.weekday() >= 5 or not (dtime(9, 15) <= now.time() <= dtime(15, 30)):
-        return {"status": "CLOSED", "reason": "Market is closed."}
-    if last_tick_time is None:
-        return {"status": "STALE", "reason": "No price received yet today."}
-    age = (now - last_tick_time).total_seconds()
-    if age > 120:
-        return {"status": "STALE", "reason": f"No new price for {int(age)} seconds."}
-    if len(recent_prices) >= 2 and recent_prices[-1] == recent_prices[-2]:
-        return {"status": "STALE", "reason": "Price unchanged for 2 minute readings."}
-    return {"status": "LIVE", "reason": f"Last price {int(age)} seconds ago."}
+    def test(self, now: float, day: str) -> Dict[str, Any]:
+        if not self.configured():
+            return {**self.status(day), "ok": False, "message": "Not set up yet."}
+        if now - self.last_test < TEST_GAP_SEC:
+            return {**self.status(day), "ok": False, "message": "Wait a few seconds between tests."}
+        self.last_test = now
+        ok = self.send("NOVAFORGE test alert: Telegram is connected. Real alerts arrive only when a CALL or PUT SETUP forms.")
+        return {**self.status(day), "ok": ok, "message": "Test sent. Check Telegram." if ok else "Could not send. See the error below."}
