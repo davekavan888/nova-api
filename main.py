@@ -26,6 +26,7 @@ from signals import SignalLog
 import option_lookup as OL
 from datetime import datetime as _dt
 import report as R
+import chartdata as CD
 from fastapi.responses import Response
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -282,6 +283,18 @@ def signals_view():
                     "m5": r["m5"], "m10": r["m10"], "m15": r["m15"], "m30": r["m30"],
                     "mfe30": r["mfe30"], "mae30": r["mae30"]} for r in signal_log.recent(40)],
     }
+
+
+@app.get("/api/chart", dependencies=[Depends(require_key)])
+def chart_view():
+    """Latest session's saved prices plus the forecasts made that day, each marked right/wrong/open."""
+    return CD.chart(forecasts, time.time(), VALID_FROM_TS)
+
+
+@app.get("/api/stretch", dependencies=[Depends(require_key)])
+def stretch_view():
+    """How far price is from the previous close in daily sigmas, plus what past days showed."""
+    return CD.stretch_report(forecasts, time.time())
 
 
 @app.get("/api/orb", dependencies=[Depends(require_key)])
