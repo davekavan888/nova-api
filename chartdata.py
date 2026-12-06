@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import math
 import statistics
+
+import rules as RU
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -34,6 +36,15 @@ def _day(ts: float) -> str:
     return datetime.fromtimestamp(ts, IST).strftime("%Y-%m-%d")
 
 
+def _real_day(ticks: List[Tuple[float, float]]) -> bool:
+    d = RU.CONFIG["data"]
+    if len(ticks) < d["min_ticks_per_day"]:
+        return False
+    prices = [p for _, p in ticks]
+    lo, hi = min(prices), max(prices)
+    return lo > 0 and (hi - lo) / lo >= d["min_day_range_pct"]
+
+
 def _load_days(store: Any, now: float) -> Dict[str, List[Tuple[float, float]]]:
     hit = _cache.get("days")
     if hit and now - hit[0] < CACHE_SECONDS:
@@ -44,6 +55,10 @@ def _load_days(store: Any, now: float) -> Dict[str, List[Tuple[float, float]]]:
     days: Dict[str, List[Tuple[float, float]]] = {}
     for ts, p in rows:
         days.setdefault(_day(ts), []).append((ts, p))
+    # Holidays and frozen-feed days look like a flat line (or a handful of readings): leave them out of every
+    # calculation. The newest day is kept while it is still filling up, if it has at least a few readings.
+    latest = max(days) if days else None
+    days = {d: v for d, v in days.items() if _real_day(v) or (d == latest and len(v) >= 5)}
     _cache["days"] = (now, days)
     return days
 
