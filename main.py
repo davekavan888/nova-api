@@ -31,6 +31,7 @@ import alerts as AL
 import idea as IDEA
 import rules as RU
 import shadow as SH
+import desk as DK
 from fastapi.responses import Response
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -69,6 +70,8 @@ def _market_open_now(now: datetime) -> bool:
 
 
 _quote_cache: dict = {}
+_latest: dict = {}                       # newest price, opening range and SENSEX price, saved by the recorder every minute
+_sx_orb_cache: dict = {"ts": 0.0, "v": None}
 
 
 def _get_quote(strike: int, side: str, max_age: float = 20.0):
@@ -181,6 +184,75 @@ def _resolve_quotes(now_ts: float) -> None:
         time.sleep(1.1)
 
 
+def _sensex_orb():
+    """SENSEX opening range, asked from the broker at most once every 5 minutes."""
+    if _sx_orb_cache["v"] and time.time() - _sx_orb_cache["ts"] < 300:
+        return _sx_orb_cache["v"]
+    o = bridge.orb("SENSEX")
+    if o.get("status") == "ok":
+        _sx_orb_cache.update(ts=time.time(), v={"high": float(o["high"]), "low": float(o["low"])})
+    return _sx_orb_cache["v"]
+
+
+def _build_desk() -> dict:
+    """The Trade Desk checklist and verdict, from what the recorder already saved plus one cached option quote."""
+    now = datetime.now(IST)
+    ts = time.time()
+    st = dict(_latest)
+    minutes = now.hour * 60 + now.minute
+    today = now.strftime("%Y-%m-%d")
+    ctx = {"market_open": _market_open_now(now), "minutes": minutes, "today": today, "price": st.get("price"), "orb": st.get("orb"),
+           "feed_ok": bool(st) and ts - st.get("ts", 0) <= 180 and not st.get("stale")}
+    track = None
+    try:
+        tr = shadow.summary()
+        h30 = tr["horizons"]["30"]["passed"]
+        track = {"passed_n": tr["by_status"].get("PASSED", 0), "blocked_n": tr["by_status"].get("BLOCKED_SHADOW", 0),
+                 "skipped_n": tr["by_status"].get("COOLDOWN_SKIPPED", 0), "graded_n": h30["n"], "needed": tr["independent_needed"],
+                 "sample_status": h30["sample_status"], "mean_net_pnl_30m": h30["mean_net_pnl"], "ci_low": h30["ci_low"],
+                 "ci_high": h30["ci_high"], "edge": h30["edge"], "rule_version": tr["rule_version"]}
+    except Exception as e:
+        print(f"[desk] track {type(e).__name__}", flush=True)
+    ctx["track"] = track
+    if ctx["market_open"] and ctx["feed_ok"] and ctx["orb"]:
+        price = float(ctx["price"])
+        hi, lo = ctx["orb"]["high"], ctx["orb"]["low"]
+        pairs = _today_pairs(ts, now)
+        days = CD._load_days(forecasts, ts)
+        prior = [d for d in sorted(days) if d < today]
+        prev_close = days[prior[-1]][-1][1] if prior else None
+        stretch = CD.stretch_now(days)
+        widths = [w for w in (RU.ib_width_from_ticks(days[d]) for d in prior) if w]
+        sxp = float(st.get("sx") or 0)
+        try:
+            so = _sensex_orb()
+        except Exception as e:
+            print(f"[desk] sensex {type(e).__name__}", flush=True)
+            so = None
+        direction, _ = DK.direction_for(price, hi, lo)
+        quote = None
+        if direction:
+            try:
+                quote = _get_quote(int(round(price / 50.0) * 50), direction, max_age=45.0)
+            except Exception as e:
+                print(f"[desk] quote {type(e).__name__}", flush=True)
+        recent = [x for _, x in forecasts.ticks_between(ts - 3600, ts)]
+        ranges = []
+        for h in (5, 10):
+            b = make_band(price, recent, h)
+            half = (b["hi"] - b["lo"]) / 2 / Z_80
+            ranges.append({"minutes": h, "low": b["lo"], "high": b["hi"],
+                           "lean": round(price + half if direction == "CALL" else price - half, 1) if direction else None})
+        ctx.update({"pairs": pairs, "prev_close": prev_close, "change_pts": round(price - prev_close, 1) if prev_close else None,
+                    "stretch": {"z": stretch["z"], "label": stretch["label"]} if stretch.get("available") else None,
+                    "ib_ratio": RU.ib_ratio(hi - lo, widths), "gap_flag": RU.gap_tag(pairs[0][1] if pairs else None, prev_close),
+                    "nr4": RU.nr4_tag(dict(pairs), minutes), "quote": quote, "ranges": ranges,
+                    "sx": {"price": sxp or None, "high": so["high"] if so else None, "low": so["low"] if so else None}})
+    out = DK.build(ctx)
+    out["track"] = track
+    return out
+
+
 def _alert_extra(direction: str, price: float, ts: float) -> str:
     """Extra lines for the Telegram alert: likely ranges from recent moves, and an option idea by the standing rules
     (stop 10% below, target 15% above). Estimates only, never a promise."""
@@ -236,6 +308,8 @@ def _record_once(state: dict) -> None:
             print("[guard] feed looks frozen; no new predictions this minute", flush=True)
         # Automatic signal log: uses the server's own ORB levels, places no orders.
         orb = bridge.orb("NIFTY")
+        _latest.update({"ts": ts, "price": p, "stale": stale, "sx": (snap.get("ltp") or {}).get("SENSEX"),
+                        "orb": {"high": float(orb["high"]), "low": float(orb["low"])} if orb.get("status") == "ok" else None})
         if orb.get("status") == "ok" and not stale:
             sid = signal_log.step(state, ts, p, orb["high"], orb["low"], minutes)
             if sid:
@@ -500,6 +574,12 @@ def idea_view(side: str = "CALL", points: str = "10,16,26"):
 def shadow_view():
     """Passed versus blocked setups for the current rule version, with real option results once they exist."""
     return shadow.summary()
+
+
+@app.get("/api/desk", dependencies=[Depends(require_key)])
+def desk_view():
+    """Trade Desk home: the tick checklist and the verdict, with the option plan when the rules are met."""
+    return _build_desk()
 
 
 @app.get("/api/orb", dependencies=[Depends(require_key)])
