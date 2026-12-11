@@ -14,8 +14,11 @@ import statistics
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 CONFIG: Dict[str, Any] = {
+    # Buffer is 0 on purpose: the raw signal itself is "2 closes beyond the opening range", so acceptance is met at the
+    # moment the signal is logged. A 5-point buffer made the gate ask for more than the signal had yet done, so almost
+    # nothing could pass when the row was tagged. The efficiency ratio is the only regime filter.
     "regime": {"er_bars": 15, "er_trend": 0.35, "er_chop": 0.30, "accept_closes": 2,
-               "buffer_min_pts": 5.0, "buffer_ib_fraction": 0.10, "max_span_min": 20},
+               "buffer_min_pts": 0.0, "buffer_ib_fraction": 0.0, "max_span_min": 20},
     "gates": {"hard_block": ["regime", "spread"], "spread_max_pct": 0.015, "cooldown_min": 30},
     "tags": {"ib_wide_ratio": 1.75, "ib_history_days": 10, "ib_min_days": 5, "nr4_ratio": 0.65, "gap_pct": 0.0075,
              "midday": ["11:30", "13:15"],

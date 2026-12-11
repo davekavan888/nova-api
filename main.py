@@ -32,6 +32,8 @@ import idea as IDEA
 import rules as RU
 import shadow as SH
 import desk as DK
+import candles as CS
+import backtest as BT
 from fastapi.responses import Response
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -53,6 +55,16 @@ forecasts = ForecastStore()
 signal_log = SignalLog(forecasts)
 alerter = AL.AlertBot()
 shadow = SH.ShadowLog(forecasts)
+candle_store = CS.CandleStore(forecasts)
+
+
+def _candle_api():
+    with bridge._lock:
+        bridge._ensure_session()
+        return bridge._api
+
+
+backfiller = CS.Backfiller(candle_store, _candle_api, lambda: _market_open_now(datetime.now(IST)))
 
 # Data-quality settings. Predictions before VALID_FROM came from a feed that could freeze,
 # so they are excluded from every report.
@@ -360,6 +372,7 @@ def startup() -> None:
     forecasts.init()
     signal_log.init()
     shadow.init()
+    candle_store.init()
     review_budget.init()
     threading.Thread(target=_recorder_loop, daemon=True).start()
     threading.Thread(target=_master_loop, daemon=True).start()
@@ -580,6 +593,37 @@ def shadow_view():
 def desk_view():
     """Trade Desk home: the tick checklist and the verdict, with the option plan when the rules are met."""
     return _build_desk()
+
+
+_CLOSED_ONLY = "The market is open. Run this after 3:40 PM IST or before 9:00 AM IST on a trading day."
+
+
+@app.post("/api/backfill/probe", dependencies=[Depends(require_key)])
+def backfill_probe():
+    """Asks the broker for 1, 7, 15 and 30 days of 1-minute candles and reports what comes back. Saves nothing."""
+    if _market_open_now(datetime.now(IST)):
+        raise HTTPException(status_code=409, detail=_CLOSED_ONLY)
+    return CS.probe(_candle_api)
+
+
+@app.post("/api/backfill/start", dependencies=[Depends(require_key)])
+def backfill_start(days: int = 60):
+    """Fills the candle history table in the background (newest week first). Stops by itself if the market opens."""
+    if _market_open_now(datetime.now(IST)):
+        raise HTTPException(status_code=409, detail=_CLOSED_ONLY)
+    started = backfiller.start(min(max(days, 7), 400))
+    return {"started": started, **backfiller.status()}
+
+
+@app.get("/api/backfill/status", dependencies=[Depends(require_key)])
+def backfill_status():
+    return backfiller.status()
+
+
+@app.get("/api/backtest", dependencies=[Depends(require_key)])
+def backtest_view(unlock_holdout: int = 0):
+    """Regime gate on saved history, split into discovery, validation and a sealed holdout."""
+    return BT.build(candle_store, bool(unlock_holdout))
 
 
 @app.get("/api/orb", dependencies=[Depends(require_key)])
