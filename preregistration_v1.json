@@ -1,0 +1,113 @@
+{
+  "abort_only_on": [
+    "feed corruption",
+    "broker API outage",
+    "logging bug"
+  ],
+  "config": {
+    "charges": {
+      "brokerage_per_order": 20.0,
+      "exchange_txn": 0.000355299,
+      "gst": 0.18,
+      "sebi": 1e-06,
+      "stamp_buy": 3e-05,
+      "stt_sell": 0.0015
+    },
+    "data": {
+      "min_day_range_pct": 0.0015,
+      "min_ticks_per_day": 200,
+      "skip_stale_ticks": true
+    },
+    "gates": {
+      "cooldown_min": 30,
+      "hard_block": [
+        "regime",
+        "spread"
+      ],
+      "spread_max_pct": 0.015
+    },
+    "quotes": {
+      "expire_after_sec": 600,
+      "max_per_minute": 3,
+      "max_tries": 3,
+      "snapshot_minutes": [
+        5,
+        10,
+        15,
+        30
+      ]
+    },
+    "regime": {
+      "accept_closes": 2,
+      "buffer_ib_fraction": 0.0,
+      "buffer_min_pts": 0.0,
+      "er_bars": 15,
+      "er_chop": 0.3,
+      "er_trend": 0.35,
+      "max_span_min": 20
+    },
+    "stats": {
+      "bootstrap_resamples": 5000,
+      "confidence": 0.95,
+      "min_independent": 100,
+      "seed": 7
+    },
+    "tags": {
+      "buckets": [
+        [
+          "OPEN_0930_1045",
+          "09:30",
+          "10:45"
+        ],
+        [
+          "MID_1045_1315",
+          "10:45",
+          "13:15"
+        ],
+        [
+          "LATE_1315_1500",
+          "13:15",
+          "15:00"
+        ]
+      ],
+      "gap_pct": 0.0075,
+      "ib_history_days": 10,
+      "ib_min_days": 5,
+      "ib_wide_ratio": 1.75,
+      "midday": [
+        "11:30",
+        "13:15"
+      ],
+      "nr4_ratio": 0.65
+    }
+  },
+  "exploratory_only": [
+    "VIX and CPR tags (not yet logged)",
+    "time-bucket results",
+    "sensex_aligned",
+    "pre_breakout_nr4",
+    "gap_flag"
+  ],
+  "fail_or_stop_if": [
+    "day-block bootstrap 95% range entirely below zero after 100 trades",
+    "BLOCKED setups beat PASSED setups after 100 trades"
+  ],
+  "frozen_on": "2026-12-21",
+  "max_trading_days": 90,
+  "min_independent_trades": 100,
+  "min_trading_days": 30,
+  "mode": "PAPER_ONLY",
+  "name": "novaforges_paper_test_v1",
+  "no_changes_during_test": true,
+  "pass_requires_all": [
+    "independent_trades >= 100",
+    "trading_days >= 30",
+    "day-block bootstrap 95% lower bound > 0",
+    "result still > 0 without the best day",
+    "PASSED mean > BLOCKED mean"
+  ],
+  "primary_metric": "mean net P&L per independent trade (30 min horizon), buy at ask, sell at bid, all charges",
+  "primary_question": "Does the regime gate (PASSED vs BLOCKED_SHADOW) change net expectancy per independent trade after charges?",
+  "risk_cap_per_trade_inr": 2250,
+  "rule_version": "de0a7af018"
+}
