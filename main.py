@@ -59,6 +59,7 @@ alerter = AL.AlertBot()
 alerterB = AB.AlertBotB()
 shadow = SH.ShadowLog(forecasts)
 sensex_store = SX.SensexStore(forecasts)
+sensex_alerter = SX.SensexAlertBot()
 candle_store = CS.CandleStore(forecasts)
 
 
@@ -331,6 +332,14 @@ def _record_once(state: dict) -> None:
         try:   # SENSEX data layer: its own table, never touches NIFTY rules or signals
             if not stale:
                 sensex_store.add(ts, (snap.get("ltp") or {}).get("SENSEX"))
+                sx_now = float((snap.get("ltp") or {}).get("SENSEX") or 0)
+                so = _sensex_orb()
+                if sx_now > 0 and so:
+                    sx_pairs = SX.sensex_pairs(sensex_store, ts, now.strftime("%Y-%m-%d"))
+                    sx_reg = SX.sensex_regime(sx_pairs, so["high"], so["low"])
+                    sx_want = "IMBALANCED_UP" if DK.direction_for(sx_now, so["high"], so["low"])[0] == "CALL" else "IMBALANCED_DOWN"
+                    sensex_alerter.check_new(ts, sx_now, so["high"], so["low"], minutes,
+                                             gate=lambda d: (sx_reg["regime"] == ("IMBALANCED_UP" if d == "CALL" else "IMBALANCED_DOWN"), sx_reg["regime"]))
         except Exception as e:
             print(f"[sensex] {type(e).__name__}", flush=True)
         _latest.update({"ts": ts, "price": p, "stale": stale, "sx": (snap.get("ltp") or {}).get("SENSEX"),
@@ -656,6 +665,29 @@ def sensex_day(day: str = ""):
     """SENSEX readings saved for one day (default today): count, first and last time, range, minutes missing."""
     d = day or datetime.now(IST).strftime("%Y-%m-%d")
     return sensex_store.day_summary(d)
+
+
+def pairs_ts_last(ts: float) -> float:
+    rows = sensex_store.ticks_between(ts - 300, ts)
+    return rows[-1][0] if rows else 0.0
+
+
+@app.get("/api/sensex/desk", dependencies=[Depends(require_key)])
+def sensex_desk():
+    """SENSEX checklist: the same required and supporting checks as NIFTY, without option quotes for now."""
+    now = datetime.now(IST)
+    ts = time.time()
+    so = _sensex_orb()
+    pairs = SX.sensex_pairs(sensex_store, ts, now.strftime("%Y-%m-%d"))
+    price = pairs[-1][1] if pairs else None
+    hi, lo = (so["high"], so["low"]) if so else (None, None)
+    ctx = {"market_open": _market_open_now(now), "minutes": now.hour * 60 + now.minute, "today": now.strftime("%Y-%m-%d"),
+           "price": price, "orb": {"high": hi, "low": lo} if hi else None, "feed_ok": bool(pairs) and (ts - pairs_ts_last(ts)) < 180,
+           "pairs": pairs, "quote": None}
+    out = DK.build(ctx)
+    out["instrument"] = "SENSEX"
+    out["note"] = "Option strike, premium, stop and target for SENSEX come in phase three."
+    return out
 
 
 @app.get("/api/orb", dependencies=[Depends(require_key)])
