@@ -28,6 +28,7 @@ from datetime import datetime as _dt
 import report as R
 import chartdata as CD
 import alerts as AL
+import alerts_b as AB
 import idea as IDEA
 import rules as RU
 import shadow as SH
@@ -54,6 +55,7 @@ journal = Journal()
 forecasts = ForecastStore()
 signal_log = SignalLog(forecasts)
 alerter = AL.AlertBot()
+alerterB = AB.AlertBotB()
 shadow = SH.ShadowLog(forecasts)
 candle_store = CS.CandleStore(forecasts)
 
@@ -287,9 +289,13 @@ def _alert_extra(direction: str, price: float, ts: float) -> str:
             tick = lambda v: round(v / 0.05) * 0.05
             entry, stop, target = tick(ask), tick(ask * 0.9), tick(ask * 1.15)
             lot = int(q.get("lot_size") or 65)
+            limit = round(ask * 1.03 / 0.05) * 0.05            # do not chase: skip if the option is more than 3% above this
+            valid = datetime.fromtimestamp(ts + 120, IST).strftime("%I:%M %p").lstrip("0")
             parts.append(f"Option idea: ATM {strike} {direction} (expiry {q.get('expiry')})\n"
                          f"Buy about {entry:.2f} (ask) · Stop {stop:.2f} (−10%) · Target {target:.2f} (+15%)\n"
-                         f"Per lot ({lot}): loss at stop about ₹{(entry - stop) * lot:,.0f}, gain at target about ₹{(target - entry) * lot:,.0f}")
+                         f"Per lot ({lot}): loss at stop about ₹{(entry - stop) * lot:,.0f}, gain at target about ₹{(target - entry) * lot:,.0f}\n"
+                         f"Do not chase: skip if the option is above {limit:.2f} when you order.\n"
+                         f"Valid until {valid} only. Skip if it is late.")
         else:
             parts.append("Option price not available right now. Use the Premium check in the Trade Log tab.")
     except Exception as e:
@@ -335,6 +341,12 @@ def _record_once(state: dict) -> None:
                               gate=lambda d: _alert_gate(d, p, ts, now, orb))
             except Exception as e:
                 print(f"[alert] {type(e).__name__}", flush=True)
+            try:   # channel B: new clear setups, separate chat, no time gap or daily cap
+                alerterB.check_new(ts, p, orb["high"], orb["low"], minutes,
+                                   enrich=lambda d: _alert_extra(d, p, ts),
+                                   gate=lambda d: _alert_gate(d, p, ts, now, orb))
+            except Exception as e:
+                print(f"[alertB] {type(e).__name__}", flush=True)
         if not stale and now.minute % 5 == 0 and state.get("slot") != minutes:
             # Only horizons that finish before the close.
             allowed = [h for h in HORIZONS if minutes + h <= CLOSE_MIN]
@@ -611,7 +623,7 @@ def backfill_start(days: int = 60):
     """Fills the candle history table in the background (newest week first). Stops by itself if the market opens."""
     if _market_open_now(datetime.now(IST)):
         raise HTTPException(status_code=409, detail=_CLOSED_ONLY)
-    started = backfiller.start(min(max(days, 7), 400))
+    started = backfiller.start(min(max(days, 7), 1000))
     return {"started": started, **backfiller.status()}
 
 
@@ -624,6 +636,11 @@ def backfill_status():
 def backtest_view(unlock_holdout: int = 0):
     """Regime gate on saved history, split into discovery, validation and a sealed holdout."""
     return BT.build(candle_store, bool(unlock_holdout))
+
+
+@app.get("/api/alerts/b/status", dependencies=[Depends(require_key)])
+def alerts_b_status():
+    return alerterB.status_b()
 
 
 @app.get("/api/orb", dependencies=[Depends(require_key)])
