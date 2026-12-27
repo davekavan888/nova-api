@@ -32,6 +32,7 @@ import alerts_b as AB
 import idea as IDEA
 import rules as RU
 import shadow as SH
+import sensex as SX
 import desk as DK
 import candles as CS
 import backtest as BT
@@ -57,6 +58,7 @@ signal_log = SignalLog(forecasts)
 alerter = AL.AlertBot()
 alerterB = AB.AlertBotB()
 shadow = SH.ShadowLog(forecasts)
+sensex_store = SX.SensexStore(forecasts)
 candle_store = CS.CandleStore(forecasts)
 
 
@@ -326,6 +328,11 @@ def _record_once(state: dict) -> None:
             print("[guard] feed looks frozen; no new predictions this minute", flush=True)
         # Automatic signal log: uses the server's own ORB levels, places no orders.
         orb = bridge.orb("NIFTY")
+        try:   # SENSEX data layer: its own table, never touches NIFTY rules or signals
+            if not stale:
+                sensex_store.add(ts, (snap.get("ltp") or {}).get("SENSEX"))
+        except Exception as e:
+            print(f"[sensex] {type(e).__name__}", flush=True)
         _latest.update({"ts": ts, "price": p, "stale": stale, "sx": (snap.get("ltp") or {}).get("SENSEX"),
                         "orb": {"high": float(orb["high"]), "low": float(orb["low"])} if orb.get("status") == "ok" else None})
         if orb.get("status") == "ok" and not stale:
@@ -384,6 +391,7 @@ def startup() -> None:
     forecasts.init()
     signal_log.init()
     shadow.init()
+    sensex_store.init()
     candle_store.init()
     review_budget.init()
     threading.Thread(target=_recorder_loop, daemon=True).start()
@@ -641,6 +649,13 @@ def backtest_view(unlock_holdout: int = 0):
 @app.get("/api/alerts/b/status", dependencies=[Depends(require_key)])
 def alerts_b_status():
     return alerterB.status_b()
+
+
+@app.get("/api/sensex/day", dependencies=[Depends(require_key)])
+def sensex_day(day: str = ""):
+    """SENSEX readings saved for one day (default today): count, first and last time, range, minutes missing."""
+    d = day or datetime.now(IST).strftime("%Y-%m-%d")
+    return sensex_store.day_summary(d)
 
 
 @app.get("/api/orb", dependencies=[Depends(require_key)])
