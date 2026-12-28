@@ -147,6 +147,12 @@ def build(ctx: Dict[str, Any]) -> Dict[str, Any]:
     out["items"] = items
     applicable = [s for s in supporting if s["status"] in ("pass", "caution", "fail")]
     out["supporting"] = {"agree": sum(1 for s in applicable if s["status"] == "pass"), "total": len(applicable)}
+    # Setup quality: how many supporting checks agree, as one reading. Information only, never a filter.
+    agree, total = out["supporting"]["agree"], out["supporting"]["total"]
+    frac = agree / total if total else 0.0
+    label = "Strong" if frac >= 0.75 else "Fair" if frac >= 0.5 else "Weak" if total else "Not available"
+    out["quality"] = {"agree": agree, "total": total, "label": label,
+                      "note": "How many supporting checks agree. It informs you; it never blocks a setup."}
 
     hard_fail = [i for i in items if i["hard"] and i["status"] == "fail"]
     if direction is None:
