@@ -32,7 +32,6 @@ import alerts_b as AB
 import idea as IDEA
 import rules as RU
 import shadow as SH
-import sensex as SX
 import desk as DK
 import candles as CS
 import backtest as BT
@@ -58,8 +57,6 @@ signal_log = SignalLog(forecasts)
 alerter = AL.AlertBot()
 alerterB = AB.AlertBotB()
 shadow = SH.ShadowLog(forecasts)
-sensex_store = SX.SensexStore(forecasts)
-sensex_alerter = SX.SensexAlertBot()
 candle_store = CS.CandleStore(forecasts)
 
 
@@ -87,7 +84,7 @@ def _market_open_now(now: datetime) -> bool:
 
 
 _quote_cache: dict = {}
-_latest: dict = {}                       # newest price, opening range and SENSEX price, saved by the recorder every minute
+_latest: dict = {}                       # newest NIFTY price and opening range, saved by the recorder every minute
 _sx_orb_cache: dict = {"ts": 0.0, "v": None}
 
 
@@ -159,14 +156,6 @@ def _tag_signal(sid: int, ts: float, price: float, now, orb: dict, snap: dict) -
     widths = [w for w in (RU.ib_width_from_ticks(days[d]) for d in prior) if w]
     tags["ib_ratio"] = RU.ib_ratio(reg["ib_width"], widths)
     tags["gap_flag"] = RU.gap_tag(pairs[0][1] if pairs else None, days[prior[-1]][-1][1] if prior else None)
-    try:   # SENSEX confirmation: is SENSEX also outside its own opening range, in the same direction?
-        sx = float((snap.get("ltp") or {}).get("SENSEX") or 0)
-        time.sleep(1.1)     # stay clear of the 1 request per second limit
-        so = bridge.orb("SENSEX")
-        if sx > 0 and so.get("status") == "ok":
-            tags["sensex_aligned"] = 1 if ((direction == "CALL" and sx > so["high"]) or (direction == "PUT" and sx < so["low"])) else 0
-    except Exception as e:
-        print(f"[tag] sensex {type(e).__name__}", flush=True)
     spread = None
     strike = None
     try:
@@ -201,16 +190,6 @@ def _resolve_quotes(now_ts: float) -> None:
         time.sleep(1.1)
 
 
-def _sensex_orb():
-    """SENSEX opening range, asked from the broker at most once every 5 minutes."""
-    if _sx_orb_cache["v"] and time.time() - _sx_orb_cache["ts"] < 300:
-        return _sx_orb_cache["v"]
-    o = bridge.orb("SENSEX")
-    if o.get("status") == "ok":
-        _sx_orb_cache.update(ts=time.time(), v={"high": float(o["high"]), "low": float(o["low"])})
-    return _sx_orb_cache["v"]
-
-
 def _build_desk() -> dict:
     """The Trade Desk checklist and verdict, from what the recorder already saved plus one cached option quote."""
     now = datetime.now(IST)
@@ -240,12 +219,6 @@ def _build_desk() -> dict:
         prev_close = days[prior[-1]][-1][1] if prior else None
         stretch = CD.stretch_now(days)
         widths = [w for w in (RU.ib_width_from_ticks(days[d]) for d in prior) if w]
-        sxp = float(st.get("sx") or 0)
-        try:
-            so = _sensex_orb()
-        except Exception as e:
-            print(f"[desk] sensex {type(e).__name__}", flush=True)
-            so = None
         direction, _ = DK.direction_for(price, hi, lo)
         quote = None
         if direction:
@@ -264,7 +237,7 @@ def _build_desk() -> dict:
                     "stretch": {"z": stretch["z"], "label": stretch["label"]} if stretch.get("available") else None,
                     "ib_ratio": RU.ib_ratio(hi - lo, widths), "gap_flag": RU.gap_tag(pairs[0][1] if pairs else None, prev_close),
                     "nr4": RU.nr4_tag(dict(pairs), minutes), "quote": quote, "ranges": ranges,
-                    "sx": {"price": sxp or None, "high": so["high"] if so else None, "low": so["low"] if so else None}})
+                    "sx": None})
     out = DK.build(ctx)
     out["track"] = track
     return out
@@ -329,20 +302,7 @@ def _record_once(state: dict) -> None:
             print("[guard] feed looks frozen; no new predictions this minute", flush=True)
         # Automatic signal log: uses the server's own ORB levels, places no orders.
         orb = bridge.orb("NIFTY")
-        try:   # SENSEX data layer: its own table, never touches NIFTY rules or signals
-            if not stale:
-                sensex_store.add(ts, (snap.get("ltp") or {}).get("SENSEX"))
-                sx_now = float((snap.get("ltp") or {}).get("SENSEX") or 0)
-                so = _sensex_orb()
-                if sx_now > 0 and so:
-                    sx_pairs = SX.sensex_pairs(sensex_store, ts, now.strftime("%Y-%m-%d"))
-                    sx_reg = SX.sensex_regime(sx_pairs, so["high"], so["low"])
-                    sx_want = "IMBALANCED_UP" if DK.direction_for(sx_now, so["high"], so["low"])[0] == "CALL" else "IMBALANCED_DOWN"
-                    sensex_alerter.check_new(ts, sx_now, so["high"], so["low"], minutes,
-                                             gate=lambda d: (sx_reg["regime"] == ("IMBALANCED_UP" if d == "CALL" else "IMBALANCED_DOWN"), sx_reg["regime"]))
-        except Exception as e:
-            print(f"[sensex] {type(e).__name__}", flush=True)
-        _latest.update({"ts": ts, "price": p, "stale": stale, "sx": (snap.get("ltp") or {}).get("SENSEX"),
+        _latest.update({"ts": ts, "price": p, "stale": stale,
                         "orb": {"high": float(orb["high"]), "low": float(orb["low"])} if orb.get("status") == "ok" else None})
         if orb.get("status") == "ok" and not stale:
             sid = signal_log.step(state, ts, p, orb["high"], orb["low"], minutes)
@@ -400,7 +360,6 @@ def startup() -> None:
     forecasts.init()
     signal_log.init()
     shadow.init()
-    sensex_store.init()
     candle_store.init()
     review_budget.init()
     threading.Thread(target=_recorder_loop, daemon=True).start()
@@ -660,39 +619,9 @@ def alerts_b_status():
     return alerterB.status_b()
 
 
-@app.get("/api/sensex/day", dependencies=[Depends(require_key)])
-def sensex_day(day: str = ""):
-    """SENSEX readings saved for one day (default today): count, first and last time, range, minutes missing."""
-    d = day or datetime.now(IST).strftime("%Y-%m-%d")
-    return sensex_store.day_summary(d)
-
-
-def pairs_ts_last(ts: float) -> float:
-    rows = sensex_store.ticks_between(ts - 300, ts)
-    return rows[-1][0] if rows else 0.0
-
-
-@app.get("/api/sensex/desk", dependencies=[Depends(require_key)])
-def sensex_desk():
-    """SENSEX checklist: the same required and supporting checks as NIFTY, without option quotes for now."""
-    now = datetime.now(IST)
-    ts = time.time()
-    so = _sensex_orb()
-    pairs = SX.sensex_pairs(sensex_store, ts, now.strftime("%Y-%m-%d"))
-    price = pairs[-1][1] if pairs else None
-    hi, lo = (so["high"], so["low"]) if so else (None, None)
-    ctx = {"market_open": _market_open_now(now), "minutes": now.hour * 60 + now.minute, "today": now.strftime("%Y-%m-%d"),
-           "price": price, "orb": {"high": hi, "low": lo} if hi else None, "feed_ok": bool(pairs) and (ts - pairs_ts_last(ts)) < 180,
-           "pairs": pairs, "quote": None}
-    out = DK.build(ctx)
-    out["instrument"] = "SENSEX"
-    out["note"] = "Option strike, premium, stop and target for SENSEX come in phase three."
-    return out
-
-
 @app.get("/api/orb", dependencies=[Depends(require_key)])
 def orb_levels(symbol: str = "NIFTY"):
-    if symbol not in ("NIFTY", "BANKNIFTY", "SENSEX"):
+    if symbol not in ("NIFTY", "BANKNIFTY"):
         raise HTTPException(status_code=400, detail="unknown symbol")
     return bridge.orb(symbol)
 
