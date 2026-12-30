@@ -14,11 +14,15 @@ REASONS = OrderedDict([
     ("weak_trend", "Weak trend: price was moving sideways, not in a straight line"),
     ("reversed_at_once", "Reversed at once: the breakout never got going"),
     ("gave_back", "Gave back profit: it moved our way, then came back"),
+    ("reversed_later", "Held 15 minutes, then reversed by 30 minutes"),
+    ("decay_spread", "Option lost value while NIFTY barely moved (decay and spread)"),
+    ("against_us", "Price moved against us by 30 minutes"),
     ("other", "Other: no clear pattern"),
 ])
 MIN_MOVE = 5.0        # NIFTY points: smaller than this counts as no follow-through
 BIG_MOVE = 15.0       # NIFTY points against us, counts as a real reversal
 GAVE_BACK = 10.0      # NIFTY points in our favour before it turned
+DECAY_MOVE = 10.0     # NIFTY points: under this, a loss with little spot move is decay or spread
 
 
 def reason(row: Dict[str, Any]) -> str:
@@ -37,6 +41,15 @@ def reason(row: Dict[str, Any]) -> str:
             return "reversed_at_once"
         if mfe >= GAVE_BACK:
             return "gave_back"
+    m15, m30, d = row.get("m15"), row.get("m30"), row.get("direction")
+    if m15 is not None and m30 is not None and d:
+        sign = 1 if d == "CALL" else -1
+        if sign * m15 > 0 and sign * m30 < 0:
+            return "reversed_later"
+        if sign * m30 <= -BIG_MOVE:
+            return "against_us"
+        if abs(m30) < DECAY_MOVE:
+            return "decay_spread"
     return "other"
 
 
