@@ -74,3 +74,19 @@ def report(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
                f"Most common reason: {top[1]['label']} ({top[1]['count']} of {total}). Fix this before anything else.")
     return {"total_losers": total, "reasons": [{"key": k, **v} for k, v in ranked], "summary": summary,
             "note": "Information only. Reasons are checked in order; the first one that fits is used."}
+
+
+def outcomes(rows: List[Dict[str, Any]], limit: int = 12) -> List[Dict[str, Any]]:
+    """Last traded NIFTY signals, with what price did 5, 15 and 30 minutes later, in the signal's direction."""
+    out = []
+    for r in rows:
+        if r.get("status") != "PASSED":
+            continue
+        sign = 1 if r.get("direction") == "CALL" else -1
+        steps = {}
+        for h in (5, 15, 30):
+            v = r.get(f"m{h}")
+            steps[str(h)] = None if v is None else ("right" if sign * v > 0 else "wrong")
+        out.append({"made_at": r.get("made_at"), "direction": r.get("direction"), "steps": steps})
+    out.sort(key=lambda x: -(x["made_at"] or 0))
+    return out[:limit]
