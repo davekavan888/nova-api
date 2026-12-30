@@ -33,6 +33,7 @@ import idea as IDEA
 import rules as RU
 import shadow as SH
 import desk as DK
+import fails as FL
 import candles as CS
 import backtest as BT
 from fastapi.responses import Response
@@ -617,6 +618,19 @@ def backtest_view(unlock_holdout: int = 0):
 @app.get("/api/alerts/b/status", dependencies=[Depends(require_key)])
 def alerts_b_status():
     return alerterB.status_b()
+
+
+@app.get("/api/fails", dependencies=[Depends(require_key)])
+def fails_view():
+    """Losing NIFTY trades for the current rule version, sorted by reason, with the rupee result of each reason."""
+    from contextlib import closing as _closing
+    with _closing(shadow.store._conn()) as c:
+        cur = c.execute("SELECT * FROM signals WHERE rule_version=?", (RU.RULE_VERSION,))
+        cols = [d[0] for d in cur.description]
+        rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    out = FL.report(rows)
+    out["rule_version"] = RU.RULE_VERSION
+    return out
 
 
 @app.get("/api/orb", dependencies=[Depends(require_key)])
