@@ -146,6 +146,17 @@ def build(ctx: Dict[str, Any]) -> Dict[str, Any]:
     label = "Strong" if frac >= 0.75 else "Fair" if frac >= 0.5 else "Weak" if total else "Not available"
     out["quality"] = {"agree": agree, "total": total, "label": label,
                       "note": "How many supporting checks agree. It informs you; it never blocks a setup."}
+    # Trend read: direction of the move, only when the price is moving in a straight line (efficiency).
+    er_t = reg.get("er_15")
+    if er_t is None or m30 is None:
+        out["trend"] = {"label": "Not enough data", "efficiency": None, "note": "Needs a few more minutes of prices."}
+    elif er_t >= RU.CONFIG["regime"]["er_trend"]:
+        out["trend"] = {"label": "Uptrend" if m30 > 0 else "Downtrend" if m30 < 0 else "Flat",
+                        "efficiency": round(er_t, 2), "note": "Straight-line move: efficiency at or above the trend level."}
+    elif er_t < RU.CONFIG["regime"]["er_chop"]:
+        out["trend"] = {"label": "Sideways (choppy)", "efficiency": round(er_t, 2), "note": "Zig-zag move: no clear direction yet."}
+    else:
+        out["trend"] = {"label": "Mixed", "efficiency": round(er_t, 2), "note": "Between trend and chop. Wait for clarity."}
 
     hard_fail = [i for i in items if i["hard"] and i["status"] == "fail"]
     if direction is None:
