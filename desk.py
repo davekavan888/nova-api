@@ -48,7 +48,7 @@ def build(ctx: Dict[str, Any]) -> Dict[str, Any]:
     orb = ctx.get("orb") or {}
     hi, lo = orb.get("high"), orb.get("low")
     out["market"] = {"price": price, "prev_close": ctx.get("prev_close"), "change_pts": ctx.get("change_pts"),
-                     "sensex": (ctx.get("sx") or {}).get("price")}
+                     }
     out["levels"] = {"orb_high": hi, "orb_low": lo}
     if not ctx.get("market_open"):
         out.update({"state": "CLOSED", "headline": "The market is closed. The checklist runs from 9:31 AM to 3:00 PM on trading days."})
@@ -109,13 +109,6 @@ def build(ctx: Dict[str, Any]) -> Dict[str, Any]:
                                 f"{z:+.2f}σ from yesterday's close ({st['label']}). The stretch idea is still untested."))
     else:
         supporting.append(_item("stretch", "Not already stretched", "na", "Needs a few saved days to measure."))
-    sx = ctx.get("sx") or {}
-    if direction and sx.get("price") and sx.get("high") and sx.get("low"):
-        al = sx["price"] > sx["high"] if direction == "CALL" else sx["price"] < sx["low"]
-        supporting.append(_item("sensex", "SENSEX agrees", "pass" if al else "caution",
-                                f"SENSEX {sx['price']:.0f} vs its opening range {sx['low']:.0f} to {sx['high']:.0f}."))
-    else:
-        supporting.append(_item("sensex", "SENSEX agrees", "info" if direction is None else "na", "SENSEX reading not available yet."))
     ibr = ctx.get("ib_ratio")
     ibc = RU.CONFIG["tags"]["ib_wide_ratio"]
     supporting.append(_item("range", "Opening range is not over-extended", "na" if ibr is None else "pass" if ibr <= ibc else "caution",
