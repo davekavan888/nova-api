@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 IST = timezone(timedelta(hours=5, minutes=30))
-TOKENS = {"NIFTY": ("NSE", "99926000"), "SENSEX": ("BSE", "99919000")}
+TOKENS = {"NIFTY": ("NSE", "99926000")}
 CHUNK_CALENDAR_DAYS = 7
 CALL_GAP_SEC = 1.3
 BACKOFF_SEC = (5, 15, 45)
@@ -115,7 +115,7 @@ class Backfiller:
         self.state: Dict[str, Any] = {"running": False, "started": None, "finished": None, "done": 0, "total": 0,
                                       "rows_saved": 0, "errors": [], "note": ""}
 
-    def start(self, days: int, symbols: Tuple[str, ...] = ("NIFTY", "SENSEX")) -> bool:
+    def start(self, days: int, symbols: Tuple[str, ...] = ("NIFTY",)) -> bool:
         with self._guard:
             if self.state["running"]:
                 return False
@@ -167,5 +167,4 @@ class Backfiller:
         out = dict(self.state)
         out["errors"] = list(self.state["errors"])[-8:]
         out["nifty"] = self.store.summary("NIFTY")
-        out["sensex"] = self.store.summary("SENSEX")
         return out
