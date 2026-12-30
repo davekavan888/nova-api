@@ -633,6 +633,17 @@ def fails_view():
     return out
 
 
+@app.get("/api/outcomes", dependencies=[Depends(require_key)])
+def outcomes_view():
+    """Last traded NIFTY signals and whether price was right 5, 15 and 30 minutes later."""
+    from contextlib import closing as _closing
+    with _closing(shadow.store._conn()) as c:
+        cur = c.execute("SELECT * FROM signals WHERE rule_version=? ORDER BY made_at DESC LIMIT 200", (RU.RULE_VERSION,))
+        cols = [d[0] for d in cur.description]
+        rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    return {"rule_version": RU.RULE_VERSION, "items": FL.outcomes(rows)}
+
+
 @app.get("/api/orb", dependencies=[Depends(require_key)])
 def orb_levels(symbol: str = "NIFTY"):
     if symbol not in ("NIFTY", "BANKNIFTY"):
