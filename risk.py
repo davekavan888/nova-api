@@ -9,6 +9,8 @@ Design rules
     (worst case), so there is no stale caller-supplied number to forget.
   * Closing a trade is ALWAYS allowed (kill switch never traps you in a position).
   * A DB trigger blocks inserts while the kill switch is engaged, even from other code.
+  * Daily loss limit is OFF by default (the owner chose per-trade, max open, trade count
+    and loss-streak limits instead). Pass max_daily_loss_pct to turn it back on.
   * All methods are synchronous. In FastAPI use plain `def` routes (threadpool) or
     asyncio.to_thread - never call them directly inside `async def`.
   * Requires a Railway Volume mounted at DATA_DIR, otherwise a redeploy wipes everything.
@@ -38,7 +40,7 @@ class RiskGuard:
         self,
         capital: float,
         max_risk_per_trade_pct: float = 1.5,
-        max_daily_loss_pct: float = 3.0,
+        max_daily_loss_pct: Optional[float] = None,   # None = no daily rupee/percentage limit
         max_trades_per_day: int = 4,
         max_open_positions: int = 1,
         max_consecutive_losses: int = 3,
@@ -52,10 +54,11 @@ class RiskGuard:
             raise ValueError("capital must be a positive number (money you can afford to lose entirely)")
         if not (0 < max_risk_per_trade_pct <= 5):
             raise ValueError("max_risk_per_trade_pct must be in (0, 5]")
-        if not (0 < max_daily_loss_pct <= 10):
-            raise ValueError("max_daily_loss_pct must be in (0, 10]")
-        if max_daily_loss_pct < max_risk_per_trade_pct:
-            raise ValueError("daily loss limit cannot be smaller than per-trade risk")
+        if max_daily_loss_pct is not None:
+            if not (0 < max_daily_loss_pct <= 10):
+                raise ValueError("max_daily_loss_pct must be in (0, 10] or None")
+            if max_daily_loss_pct < max_risk_per_trade_pct:
+                raise ValueError("daily loss limit cannot be smaller than per-trade risk")
         for n, v in (("max_trades_per_day", max_trades_per_day),
                      ("max_open_positions", max_open_positions),
                      ("max_consecutive_losses", max_consecutive_losses)):
@@ -63,7 +66,8 @@ class RiskGuard:
                 raise ValueError(f"{n} must be an integer >= 1")
         self.capital = float(capital)
         self.max_risk_per_trade = round(capital * max_risk_per_trade_pct / 100.0, 2)
-        self.max_daily_loss = round(capital * max_daily_loss_pct / 100.0, 2)
+        self.max_daily_loss = (round(capital * max_daily_loss_pct / 100.0, 2)
+                               if max_daily_loss_pct is not None else None)
         self.max_trades_per_day = max_trades_per_day
         self.max_open_positions = max_open_positions
         self.max_consecutive_losses = max_consecutive_losses
@@ -192,7 +196,7 @@ class RiskGuard:
                     return False, f"{self.max_consecutive_losses} losses in a row - stop for today", None
 
                 projected = round(realized - open_risk - risk_amount, 2)
-                if projected < -self.max_daily_loss:
+                if self.max_daily_loss is not None and projected < -self.max_daily_loss:
                     c.execute("ROLLBACK"); self._audit("REJECT", f"daily loss projected {projected}")
                     return False, (f"Worst case day Rs{projected:.0f} would breach daily limit "
                                    f"Rs{self.max_daily_loss:.0f}"), None
@@ -283,9 +287,11 @@ class RiskGuard:
             reasons.append("Max trades today")
         if streak:
             reasons.append("Loss streak limit")
-        headroom = round(self.max_daily_loss + realized - open_risk, 2)
-        if headroom <= 0:
-            reasons.append("Daily loss limit reached")
+        headroom = None
+        if self.max_daily_loss is not None:
+            headroom = round(self.max_daily_loss + realized - open_risk, 2)
+            if headroom <= 0:
+                reasons.append("Daily loss limit reached")
         return {
             "allowed": not reasons, "reasons": reasons,
             "kill_switch": k["value"] if k else "DISENGAGED",
